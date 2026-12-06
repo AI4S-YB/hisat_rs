@@ -63,13 +63,15 @@ jobs:
       - name: Install locked Rust toolchain
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          installer="$(mktemp)"
+          install_dir="$(mktemp -d)"
+          installer="$install_dir/rustup-init"
           curl --fail --silent --show-error --location --retry 3 \
             --output "$installer" "https://static.rust-lang.org/rustup/archive/1.28.2/$BUILD_TARGET/rustup-init"
           printf '%s  %s\n' "$RUSTUP_SHA256" "$installer" | sha256sum --check
           chmod +x "$installer"
           "$installer" -y --profile minimal --default-toolchain none --no-modify-path
           rm "$installer"
+          rmdir "$install_dir"
           "$HOME/.cargo/bin/rustup" toolchain install "$RUST_VERSION" --profile minimal
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)" >> "$GITHUB_ENV"
@@ -201,6 +203,8 @@ jobs:
               cat tag-error.log >&2
               exit 1
             fi
+            # gh writes the response body to stdout even when the reference is absent.
+            existing_revision=""
           fi
           tag_args=()
           if [[ -n "$existing_revision" ]]; then
