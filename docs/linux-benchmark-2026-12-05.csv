@@ -1,0 +1,25 @@
+id,phase,workload,implementation,scored_rounds,median_wall_s,median_cpu_s,max_rss_kib,paired_95pct_wall_ratio_to_cpp_lower,paired_95pct_wall_ratio_to_cpp_upper,paired_95pct_wall_ratio_to_r1_lower,paired_95pct_wall_ratio_to_r1_upper
+build-contig,Index build,"First contig, linear",pristine-cpp,6,4.180,25.120,131532,,,,
+build-contig,Index build,"First contig, linear",native-r1,6,9.185,58.465,93572,2.00606719,2.28507135,,
+build-contig,Index build,"First contig, linear",rust-2026-12-05,6,6.635,39.780,92744,1.43390425,1.66261470,0.71410476,0.72829043
+build-linear,Index build,"Whole reference, linear",pristine-cpp,6,112.270,688.165,1203072,,,,
+build-linear,Index build,"Whole reference, linear",native-r1,6,254.685,1614.760,1480812,2.22646310,2.29797740,,
+build-linear,Index build,"Whole reference, linear",rust-2026-12-05,6,194.480,1141.480,1485284,1.69518370,1.78145036,0.74951812,0.78749373
+build-graph,Index build,"Whole reference, annotated graph",pristine-cpp,6,361.380,1374.335,22165880,,,,
+build-graph,Index build,"Whole reference, annotated graph",native-r1,6,524.520,1996.990,26728032,1.43826586,1.45919973,,
+build-graph,Index build,"Whole reference, annotated graph",rust-2026-12-05,6,511.075,1954.100,26727884,1.39839423,1.44156097,0.97028589,0.98994031
+core-a,Alignment,"Sample A, core to /dev/null",pristine-cpp,6,29.305,230.020,986412,,,,
+core-a,Alignment,"Sample A, core to /dev/null",native-r1,6,37.695,295.460,1053712,1.28261243,1.29168880,,
+core-a,Alignment,"Sample A, core to /dev/null",rust-2026-12-05,6,37.765,296.020,1052772,1.28591851,1.29190704,0.99911776,1.00363244
+core-b,Alignment,"Sample B, core to /dev/null",pristine-cpp,6,21.070,164.540,780236,,,,
+core-b,Alignment,"Sample B, core to /dev/null",native-r1,6,25.395,198.005,871012,1.19766160,1.21114389,,
+core-b,Alignment,"Sample B, core to /dev/null",rust-2026-12-05,6,25.430,198.275,870948,1.19874945,1.21290324,0.99898113,1.00338459
+core-c,Alignment,"Sample C, core to /dev/null",pristine-cpp,6,24.150,189.075,764004,,,,
+core-c,Alignment,"Sample C, core to /dev/null",native-r1,6,29.750,232.735,861524,1.22811145,1.24037411,,
+core-c,Alignment,"Sample C, core to /dev/null",rust-2026-12-05,6,29.780,232.900,861520,1.22852320,1.24800759,0.99723658,1.00928058
+gzip-null,Alignment,"Sample C, gzip wrapper to /dev/null",pristine-cpp,6,33.755,246.720,759272,,,,
+gzip-null,Alignment,"Sample C, gzip wrapper to /dev/null",native-r1,6,31.765,231.600,861516,0.93597462,0.94484288,,
+gzip-null,Alignment,"Sample C, gzip wrapper to /dev/null",rust-2026-12-05,6,31.865,232.030,861516,0.93612162,0.94866232,0.99738649,1.00683147
+gzip-xfs,Alignment,"Sample C, gzip wrapper to XFS SAM",pristine-cpp,6,34.555,253.690,765252,,,,
+gzip-xfs,Alignment,"Sample C, gzip wrapper to XFS SAM",native-r1,6,32.835,235.045,863556,0.94390151,0.95345794,,
+gzip-xfs,Alignment,"Sample C, gzip wrapper to XFS SAM",rust-2026-12-05,6,32.875,235.220,863556,0.94194779,0.95890366,0.99662438,1.00702924

@@ -1,0 +1,6 @@
+[workspace]
+members = ["crates/hisat2-cli"]
+resolver = "3"
+
+[profile.release]
+lto = true

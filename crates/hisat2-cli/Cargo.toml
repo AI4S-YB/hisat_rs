@@ -1,0 +1,24 @@
+[package]
+name = "hisat2-cli"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/AI4S-YB/hisat_rs"
+
+[dependencies]
+flate2 = { version = "1", default-features = false, features = ["zlib"] }
+libc = "0.2"
+mimalloc = "0.1"
+parking_lot = "0.12"
+
+[lib]
+name = "hisat2_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hisat2-rs"
+path = "src/main.rs"
+
+[[bin]]
+name = "hisat2-build-rs"
+path = "src/bin/hisat2_build_rs.rs"

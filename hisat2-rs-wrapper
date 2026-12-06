@@ -1,0 +1,13 @@
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use FindBin qw($Bin);
+
+my $core = $ENV{"HISAT2_RS_CORE"} || "$Bin/target/release/hisat2-rs";
+$ENV{"HISAT2_ALIGN_PROG"} = $core;
+# The Rust binary does not use the C++ `hisat2-align-*-debug` filename
+# convention.  Callers with a dedicated debug-profile build can select it
+# explicitly; otherwise --debug must keep using the already selected core
+# instead of inventing a non-existent `<core>-debug` path.
+$ENV{"HISAT2_ALIGN_PROG_DEBUG"} = $ENV{"HISAT2_RS_DEBUG_CORE"} || $core;
+exec($^X, "$Bin/hisat2", @ARGV) or die "Could not execute Rust HISAT2 wrapper: $!\n";
