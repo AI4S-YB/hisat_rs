@@ -57319,7 +57319,12 @@ fn popcnt_instruction_available() -> bool {
         std::arch::is_x86_feature_detected!("sse4.2")
             && std::arch::is_x86_feature_detected!("popcnt")
     }
-    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    // AArch64 always has NEON `cnt`, which `count_ones` lowers to; no runtime probe is needed.
+    #[cfg(target_arch = "aarch64")]
+    {
+        true
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
     {
         false
     }
@@ -57342,7 +57347,11 @@ fn pop64_instruction(value: u64) -> u32 {
         }
         count as u32
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        value.count_ones()
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         pop64_generic(value)
     }
