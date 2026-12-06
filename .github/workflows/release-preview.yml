@@ -203,6 +203,8 @@ jobs:
               cat tag-error.log >&2
               exit 1
             fi
+            # gh writes the response body to stdout even when the reference is absent.
+            existing_revision=""
           fi
           tag_args=()
           if [[ -n "$existing_revision" ]]; then
