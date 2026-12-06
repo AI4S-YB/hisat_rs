@@ -68,7 +68,9 @@ On the December 5 freeze, whole-reference linear construction took **194.480 s**
 
 These are six-round same-host measurements for the **December 5 binaries**. The direct-core and gzip-wrapper cases use different input and output boundaries. The XFS case includes writing and closing SAM, without `fsync`. Download the [24-row CSV](docs/linux-benchmark-2026-12-05.csv) for elapsed time, CPU time, RSS and paired intervals, or see the [full methodology](docs/VALIDATION.md#same-host-performance-2026-12-05).
 
-## License and citation
+## Contributors, license and citation
+
+The Rust port includes contributions from [CJ-Chen](https://github.com/CJ-Chen). See [AUTHORS](AUTHORS) for project contributors and upstream credits.
 
 HISAT-RS is distributed under the GNU General Public License version 3 or any later version. Upstream copyright, Bowtie 2 and suffix-sort notices are recorded in [NOTICE](NOTICE.md). The [dependency inventory](docs/DEPENDENCIES.md) lists the terms for the 23 locked crates.
 

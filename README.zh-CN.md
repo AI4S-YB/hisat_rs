@@ -68,6 +68,8 @@ python3 scripts/smoke.py
 
 已知边界包括原版四项 p8/DCV4 超时、默认建库诊断和带头 SAM 命令路径的差异、整豌豆注释图容量，以及原版比对和建库的完整参数覆盖。R1 的批准例外限定于 R1。
 
-## 许可证
+## 贡献者与许可证
+
+HISAT-RS 的 Rust 重写贡献者包括 [CJ-Chen](https://github.com/CJ-Chen)。项目贡献者和上游作者名单见 [AUTHORS](AUTHORS)。
 
 按 GPL v3 或更高版本发布。[NOTICE](NOTICE.md) 保留 HISAT2、Bowtie 2 和 Larsson–Sadakane 后缀排序的来源及版权，[依赖清单](docs/DEPENDENCIES.md) 列出 23 个锁定 crate 的许可。引用 HISAT2 请使用 Kim、Paggi、Park 等发表于 *Nature Biotechnology* 37, 907–915（2019）的论文。[DOI](https://doi.org/10.1038/s41587-019-0201-4)
