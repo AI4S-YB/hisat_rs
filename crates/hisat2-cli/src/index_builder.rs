@@ -11245,6 +11245,11 @@ impl<T: DnaText + ?Sized> DnaText for DnaTextWindow<'_, T> {
     fn is_two_bit(&self) -> bool {
         self.text.is_two_bit()
     }
+
+    fn prefix_key(&self, index: usize) -> u64 {
+        assert!(index + crate::suffix_array::PREFIX_KEY_BASES <= self.len);
+        self.text.prefix_key(self.start + index)
+    }
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
