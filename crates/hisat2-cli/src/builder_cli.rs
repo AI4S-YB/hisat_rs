@@ -484,7 +484,11 @@ fn commit_staged_family(
                 ),
             ));
         }
-        fs::File::open(path)
+        // Windows FlushFileBuffers requires a write-capable handle.
+        fs::File::options()
+            .read(true)
+            .write(cfg!(windows))
+            .open(path)
             .and_then(|file| file.sync_all())
             .map_err(|source| transaction_io(path, source))?;
     }

@@ -32,12 +32,17 @@ def write_inputs(directory):
 
 
 def command(argv, directory, label, env):
-    with (directory / f"{label}.stdout").open("xb") as stdout:
-        with (directory / f"{label}.stderr").open("xb") as stderr:
-            try:
-                subprocess.run(argv, cwd=directory, env=env, stdout=stdout, stderr=stderr, check=True, timeout=60)
-            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
-                raise SystemExit(f"{label} failed: {error}; see {directory / (label + '.stderr')}") from error
+    stdout_path = directory / f"{label}.stdout"
+    stderr_path = directory / f"{label}.stderr"
+    try:
+        with stdout_path.open("xb") as stdout, stderr_path.open("xb") as stderr:
+            subprocess.run(argv, cwd=directory, env=env, stdout=stdout, stderr=stderr, check=True, timeout=60)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+        diagnostic = stderr_path.read_text(encoding="utf-8", errors="replace").strip()
+        message = f"{label} failed: {error}; see {stderr_path}"
+        if diagnostic:
+            message += f"\n{diagnostic}"
+        raise SystemExit(message) from error
 
 
 def run_case(directory, builder, aligner, env, *, core=False):
