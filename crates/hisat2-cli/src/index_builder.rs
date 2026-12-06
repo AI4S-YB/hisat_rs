@@ -3645,14 +3645,21 @@ impl<T: DnaText> ReferenceIndexImage<T> {
 
                         let suffix_len = joined_len - suffix;
                         if suffix_len >= ftab_chars {
-                            let mut suffix_prefix = 0usize;
-                            for offset in 0..ftab_chars {
-                                let base = text.base(suffix + offset);
-                                suffix_prefix = suffix_prefix
-                                    .checked_shl(2)
-                                    .and_then(|value| value.checked_add(base as usize))
-                                    .ok_or_else(|| ReferenceBuildError::LengthOverflow)?;
-                            }
+                            let suffix_prefix = match keyed_leading_bases(text, suffix, ftab_chars)
+                            {
+                                Some(suffix_prefix) => suffix_prefix,
+                                None => {
+                                    let mut suffix_prefix = 0usize;
+                                    for offset in 0..ftab_chars {
+                                        let base = text.base(suffix + offset);
+                                        suffix_prefix = suffix_prefix
+                                            .checked_shl(2)
+                                            .and_then(|value| value.checked_add(base as usize))
+                                            .ok_or_else(|| ReferenceBuildError::LengthOverflow)?;
+                                    }
+                                    suffix_prefix
+                                }
+                            };
                             #[cfg(debug_assertions)]
                             {
                                 if last_suffix_prefix > 0 {
@@ -12269,6 +12276,23 @@ fn local_join_metadata_bytes(
     .bytes_with_word::<u16>()
 }
 
+/// The `count` bases of a two-bit `text` at `start` as one integer, first
+/// base most significant: the ftab prefix of the suffix at `start`. `None`
+/// when the caller has to read the bases one at a time.
+fn keyed_leading_bases(
+    text: &(impl DnaText + ?Sized),
+    start: usize,
+    count: usize,
+) -> Option<usize> {
+    let key_bases = crate::suffix_array::PREFIX_KEY_BASES;
+    let keyed = text.is_two_bit()
+        && (1..=key_bases).contains(&count)
+        && start
+            .checked_add(key_bases)
+            .is_some_and(|end| end <= text.len());
+    keyed.then(|| (text.prefix_key(start) >> (2 * (key_bases - count))) as usize)
+}
+
 fn write_local_linear_gfm_body_with_word<I: IndexWord, F, W1: Write + ?Sized, W2: Write + ?Sized>(
     text: &(impl DnaText + ?Sized),
     line_rate: i32,
@@ -12287,7 +12311,7 @@ where
     let joined_len = text.len();
     let linear_len = joined_len
         .checked_add(1)
-        .ok_or(ReferenceBuildError::LengthOverflow)?;
+        .ok_or_else(|| ReferenceBuildError::LengthOverflow)?;
     if I::from_u64(linear_len as u64).is_none() {
         return Err(ReferenceBuildError::IndexWordOverflow {
             field: "linear GFM row count",
@@ -12304,7 +12328,7 @@ where
     }
     let expected_eftab_len = ftab_chars
         .checked_mul(2)
-        .ok_or(ReferenceBuildError::LengthOverflow)?;
+        .ok_or_else(|| ReferenceBuildError::LengthOverflow)?;
     let line_rate = u32::try_from(line_rate).map_err(|_| {
         ReferenceBuildError::UnsupportedGfmLayout("lineRate must be greater than 3")
     })?;
@@ -12323,10 +12347,10 @@ where
 
     let line_size = 1usize
         .checked_shl(line_rate)
-        .ok_or(ReferenceBuildError::AllocationOverflow)?;
+        .ok_or_else(|| ReferenceBuildError::AllocationOverflow)?;
     let counter_size = I::WIDTH
         .checked_mul(4)
-        .ok_or(ReferenceBuildError::AllocationOverflow)?;
+        .ok_or_else(|| ReferenceBuildError::AllocationOverflow)?;
     let side_gbwt_size =
         line_size
             .checked_sub(counter_size)
@@ -12341,31 +12365,31 @@ where
     let gbwt_size = linear_len
         .checked_div(4)
         .and_then(|value| value.checked_add(1))
-        .ok_or(ReferenceBuildError::LengthOverflow)?;
+        .ok_or_else(|| ReferenceBuildError::LengthOverflow)?;
     let num_sides = gbwt_size
         .checked_add(side_gbwt_size - 1)
         .and_then(|value| value.checked_div(side_gbwt_size))
-        .ok_or(ReferenceBuildError::LengthOverflow)?;
+        .ok_or_else(|| ReferenceBuildError::LengthOverflow)?;
     let gbwt_total_len = num_sides
         .checked_mul(line_size)
-        .ok_or(ReferenceBuildError::AllocationOverflow)?;
+        .ok_or_else(|| ReferenceBuildError::AllocationOverflow)?;
     let ftab_shift = u32::try_from(
         ftab_chars
             .checked_mul(2)
-            .ok_or(ReferenceBuildError::AllocationOverflow)?,
+            .ok_or_else(|| ReferenceBuildError::AllocationOverflow)?,
     )
     .map_err(|_| ReferenceBuildError::AllocationOverflow)?;
     let ftab_len = 1usize
         .checked_shl(ftab_shift)
         .and_then(|value| value.checked_add(1))
-        .ok_or(ReferenceBuildError::AllocationOverflow)?;
+        .ok_or_else(|| ReferenceBuildError::AllocationOverflow)?;
     let sample_interval = 1usize
         .checked_shl(off_rate)
-        .ok_or(ReferenceBuildError::AllocationOverflow)?;
+        .ok_or_else(|| ReferenceBuildError::AllocationOverflow)?;
     let expected_offs_len = linear_len
         .checked_add(sample_interval - 1)
         .and_then(|value| value.checked_div(sample_interval))
-        .ok_or(ReferenceBuildError::LengthOverflow)?;
+        .ok_or_else(|| ReferenceBuildError::LengthOverflow)?;
 
     let ftab_allocated_capacity_len = pristine_elist_resize_capacity(ftab_len)?;
     let absorb_ftab_allocated_capacity_len = pristine_elist_resize_capacity(ftab_len)?;
@@ -12400,11 +12424,12 @@ where
                     .and_then(|value| value.checked_add(side_byte))
                     .and_then(|value| value.checked_mul(4))
                     .and_then(|value| value.checked_add(bit_pair))
-                    .ok_or(ReferenceBuildError::LengthOverflow)?;
+                    .ok_or_else(|| ReferenceBuildError::LengthOverflow)?;
                 let mut bwt_char = 0usize;
                 let mut count = true;
                 if row < linear_len {
-                    let suffix = next_suffix()?.ok_or(ReferenceBuildError::InvalidSuffixArray)?;
+                    let suffix =
+                        next_suffix()?.ok_or_else(|| ReferenceBuildError::InvalidSuffixArray)?;
                     let suffix = usize::try_from(suffix)
                         .map_err(|_| ReferenceBuildError::InvalidSuffixArray)?;
                     if suffix >= linear_len {
@@ -12434,22 +12459,28 @@ where
                         }
                         base_counts[bwt_char] = base_counts[bwt_char]
                             .checked_add(1)
-                            .ok_or(ReferenceBuildError::LengthOverflow)?;
+                            .ok_or_else(|| ReferenceBuildError::LengthOverflow)?;
                     }
 
                     let suffix_len = joined_len - suffix;
                     if suffix_len >= ftab_chars {
-                        let mut suffix_prefix = 0usize;
-                        for offset in 0..ftab_chars {
-                            let base = text.base(suffix + offset);
-                            if base >= 4 {
-                                return Err(ReferenceBuildError::InvalidSuffixArray);
+                        let suffix_prefix = match keyed_leading_bases(text, suffix, ftab_chars) {
+                            Some(suffix_prefix) => suffix_prefix,
+                            None => {
+                                let mut suffix_prefix = 0usize;
+                                for offset in 0..ftab_chars {
+                                    let base = text.base(suffix + offset);
+                                    if base >= 4 {
+                                        return Err(ReferenceBuildError::InvalidSuffixArray);
+                                    }
+                                    suffix_prefix = suffix_prefix
+                                        .checked_shl(2)
+                                        .and_then(|value| value.checked_add(base as usize))
+                                        .ok_or_else(|| ReferenceBuildError::LengthOverflow)?;
+                                }
+                                suffix_prefix
                             }
-                            suffix_prefix = suffix_prefix
-                                .checked_shl(2)
-                                .and_then(|value| value.checked_add(base as usize))
-                                .ok_or(ReferenceBuildError::LengthOverflow)?;
-                        }
+                        };
                         #[cfg(debug_assertions)]
                         {
                             if last_suffix_prefix > 0 {
@@ -12459,11 +12490,11 @@ where
                         }
                         let entry = suffix_prefix
                             .checked_add(1)
-                            .ok_or(ReferenceBuildError::LengthOverflow)?;
+                            .ok_or_else(|| ReferenceBuildError::LengthOverflow)?;
                         let count = ftab[entry]
                             .into_u64()
                             .checked_add(1)
-                            .ok_or(ReferenceBuildError::LengthOverflow)?;
+                            .ok_or_else(|| ReferenceBuildError::LengthOverflow)?;
                         ftab[entry] =
                             I::from_u64(count).ok_or(ReferenceBuildError::IndexWordOverflow {
                                 field: "local linear GFM ftab count",
@@ -12493,13 +12524,13 @@ where
                         )?;
                         sampled_offsets_written = sampled_offsets_written
                             .checked_add(1)
-                            .ok_or(ReferenceBuildError::LengthOverflow)?;
+                            .ok_or_else(|| ReferenceBuildError::LengthOverflow)?;
                     }
                 }
                 if count {
                     occurrence[bwt_char] = occurrence[bwt_char]
                         .checked_add(1)
-                        .ok_or(ReferenceBuildError::LengthOverflow)?;
+                        .ok_or_else(|| ReferenceBuildError::LengthOverflow)?;
                 }
                 packed |= (bwt_char as u8) << (bit_pair * 2);
             }
@@ -12528,14 +12559,14 @@ where
     }
     let z_offset = z_offsets
         .first()
-        .ok_or(ReferenceBuildError::InvalidSuffixArray)?
+        .ok_or_else(|| ReferenceBuildError::InvalidSuffixArray)?
         .into_u64();
 
     let mut fchr = [0u64; 5];
     for index in 1..4 {
         base_counts[index] = base_counts[index]
             .checked_add(base_counts[index - 1])
-            .ok_or(ReferenceBuildError::LengthOverflow)?;
+            .ok_or_else(|| ReferenceBuildError::LengthOverflow)?;
     }
     fchr[1..5].copy_from_slice(&base_counts);
 
@@ -12548,13 +12579,13 @@ where
     )?;
     let word_bits = I::WIDTH
         .checked_mul(8)
-        .ok_or(ReferenceBuildError::AllocationOverflow)?;
+        .ok_or_else(|| ReferenceBuildError::AllocationOverflow)?;
     let word_max = if word_bits == 64 {
         u64::MAX
     } else {
         1u64.checked_shl(word_bits as u32)
             .and_then(|value| value.checked_sub(1))
-            .ok_or(ReferenceBuildError::AllocationOverflow)?
+            .ok_or_else(|| ReferenceBuildError::AllocationOverflow)?
     };
     let mut eftab_cursor = 0usize;
     let mut previous_high = ftab[0];
@@ -12562,7 +12593,7 @@ where
         let low_value = ftab[index]
             .into_u64()
             .checked_add(previous_high.into_u64())
-            .ok_or(ReferenceBuildError::LengthOverflow)?;
+            .ok_or_else(|| ReferenceBuildError::LengthOverflow)?;
         let low = I::from_u64(low_value).ok_or(ReferenceBuildError::IndexWordOverflow {
             field: "local linear GFM ftab prefix",
             value: low_value,
@@ -12571,7 +12602,7 @@ where
         if absorb_ftab[index] != 0 {
             let high_value = low_value
                 .checked_add(absorb_ftab[index] as u64)
-                .ok_or(ReferenceBuildError::LengthOverflow)?;
+                .ok_or_else(|| ReferenceBuildError::LengthOverflow)?;
             let high = I::from_u64(high_value).ok_or(ReferenceBuildError::IndexWordOverflow {
                 field: "local linear GFM absorbed ftab high",
                 value: high_value,
@@ -12579,10 +12610,10 @@ where
             })?;
             let eftab_index = eftab_cursor
                 .checked_mul(2)
-                .ok_or(ReferenceBuildError::AllocationOverflow)?;
+                .ok_or_else(|| ReferenceBuildError::AllocationOverflow)?;
             let eftab_next = eftab_index
                 .checked_add(1)
-                .ok_or(ReferenceBuildError::AllocationOverflow)?;
+                .ok_or_else(|| ReferenceBuildError::AllocationOverflow)?;
             if eftab_next >= eftab.len() {
                 return Err(ReferenceBuildError::UnsupportedGfmLayout(
                     "short-suffix absorption exceeds eftab capacity",
