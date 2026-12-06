@@ -11,6 +11,10 @@ on:
         description: 'Preview tag for a draft, for example v0.1.0-preview.1'
         type: string
         required: false
+      profile_guided:
+        description: Build the binaries with profile-guided optimization
+        type: boolean
+        default: true
   push:
     tags:
       - 'v*-preview.*'
@@ -26,12 +30,14 @@ env:
   RUST_VERSION: '1.94.1'
   LIBZ_SYS_STATIC: '1'
   VCPKGRS_DISABLE: '1'
+  # Tag pushes carry no inputs and build profile-guided binaries.
+  PROFILE_GUIDED: ${{ github.event_name != 'workflow_dispatch' || inputs.profile_guided }}
 
 jobs:
   linux:
     name: Build and verify ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 35
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
@@ -72,18 +78,26 @@ jobs:
           "$installer" -y --profile minimal --default-toolchain none --no-modify-path
           rm "$installer"
           rmdir "$install_dir"
-          "$HOME/.cargo/bin/rustup" toolchain install "$RUST_VERSION" --profile minimal
+          "$HOME/.cargo/bin/rustup" toolchain install "$RUST_VERSION" --profile minimal --component llvm-tools
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)" >> "$GITHUB_ENV"
       - name: Build native CLI binaries
         run: |
           cargo "+$RUST_VERSION" fetch --locked
-          cargo "+$RUST_VERSION" build --release --locked --offline --target "$BUILD_TARGET" \
-            -p hisat2-cli --bin hisat2-build-rs --bin hisat2-rs
+          if [[ "$PROFILE_GUIDED" == true ]]; then
+            python3.12 scripts/pgo-build.py --offline --target "$BUILD_TARGET"
+          else
+            cargo "+$RUST_VERSION" build --release --locked --offline --target "$BUILD_TARGET" \
+              -p hisat2-cli --bin hisat2-build-rs --bin hisat2-rs
+          fi
       - name: Package and smoke-test extracted binaries
         run: |
+          profile=()
+          if [[ "$PROFILE_GUIDED" == true ]]; then
+            profile=(--profile-guided)
+          fi
           python3.12 scripts/package-release.py binary --target "$BUILD_TARGET" \
-            --build-dir "target/$BUILD_TARGET/release" --output release-dist
+            --build-dir "target/$BUILD_TARGET/release" --output release-dist "${profile[@]}"
       - name: Upload verified archive
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -95,7 +109,7 @@ jobs:
   desktop:
     name: Build and verify ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 35
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
@@ -124,17 +138,25 @@ jobs:
           python-version: '3.12'
       - name: Install locked Rust toolchain
         run: |
-          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component llvm-tools
           echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)" >> "$GITHUB_ENV"
       - name: Build native CLI binaries
         run: |
           cargo "+$RUST_VERSION" fetch --locked
-          cargo "+$RUST_VERSION" build --release --locked --offline --target "$BUILD_TARGET" \
-            -p hisat2-cli --bin hisat2-build-rs --bin hisat2-rs
+          if [[ "$PROFILE_GUIDED" == true ]]; then
+            python scripts/pgo-build.py --offline --target "$BUILD_TARGET"
+          else
+            cargo "+$RUST_VERSION" build --release --locked --offline --target "$BUILD_TARGET" \
+              -p hisat2-cli --bin hisat2-build-rs --bin hisat2-rs
+          fi
       - name: Package and smoke-test extracted binaries
         run: |
+          profile=()
+          if [[ "$PROFILE_GUIDED" == true ]]; then
+            profile=(--profile-guided)
+          fi
           python scripts/package-release.py binary --target "$BUILD_TARGET" \
-            --build-dir "target/$BUILD_TARGET/release" --output release-dist
+            --build-dir "target/$BUILD_TARGET/release" --output release-dist "${profile[@]}"
       - name: Upload verified archive
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

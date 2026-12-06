@@ -163,6 +163,7 @@ def package_binary(args, work, revision, epoch, repository):
         "commit": revision,
         "target": args.target,
         "toolchain": output("rustup", "run", TOOLCHAIN, "rustc", "--version"),
+        "profile_guided": args.profile_guided,
         "source": f"https://github.com/{repository}/tree/{revision}",
         "source_date_epoch": epoch,
         "corresponding_source_archive": source_basename,
@@ -222,7 +223,10 @@ def package_source(work, revision, epoch):
         f"Set LIBZ_SYS_STATIC=1, VCPKGRS_DISABLE=1, and SOURCE_DATE_EPOCH={epoch} in the build environment.\n"
         "For the release's Windows-style static CRT build, set RUSTFLAGS=-C target-feature=+crt-static.\n"
         f"Then run: cargo +{TOOLCHAIN} build --release --locked --offline -p hisat2-cli "
-        "--bin hisat2-build-rs --bin hisat2-rs\n",
+        "--bin hisat2-build-rs --bin hisat2-rs\n\n"
+        'Archives whose BUILD-INFO.json says "profile_guided": true were built with profile-guided optimization.\n'
+        "For those, add the toolchain's llvm-tools component and run this instead of the cargo command: "
+        "python3 scripts/pgo-build.py --offline\n",
         encoding="utf-8",
     )
     destination = work / f"{basename}.tar.gz"
@@ -236,6 +240,7 @@ def main():
     binary = subparsers.add_parser("binary")
     binary.add_argument("--target", choices=sorted(TARGETS), required=True)
     binary.add_argument("--build-dir", type=Path, required=True)
+    binary.add_argument("--profile-guided", action="store_true", help="record a scripts/pgo-build.py build")
     source = subparsers.add_parser("source")
     for subparser in (binary, source):
         subparser.add_argument("--output", type=Path, required=True)
