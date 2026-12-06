@@ -417,11 +417,14 @@ fn sysv_share_payload(
             });
         }
         let status = unsafe { status.assume_init() };
-        if status.shm_segsz != segment_len || status.shm_perm.mode & 0o077 != 0 {
+        // Darwin's libc packs this struct. Copy its fields before formatting.
+        let actual_segment_len = status.shm_segsz;
+        let actual_mode = status.shm_perm.mode;
+        if actual_segment_len != segment_len || actual_mode & 0o077 != 0 {
             eprintln!(
                 "Warning: shared-memory chunk is stale or has unsafe permissions (size {}, mode {:o}); replacing it",
-                status.shm_segsz,
-                status.shm_perm.mode & 0o777
+                actual_segment_len,
+                actual_mode & 0o777
             );
             remove_sysv_segment(id, memory_name)?;
             continue;

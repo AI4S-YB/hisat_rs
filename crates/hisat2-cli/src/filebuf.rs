@@ -1,6 +1,10 @@
-use std::ffi::{CString, c_void};
+#[cfg(not(windows))]
+use std::ffi::CString;
+use std::ffi::c_void;
 use std::io;
 use std::os::raw::{c_char, c_int};
+#[cfg(windows)]
+use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::{self, NonNull};
 use std::sync::Mutex;
@@ -17,8 +21,15 @@ mod cstdio {
     }
 
     unsafe extern "C" {
+        #[cfg(not(windows))]
+        #[cfg_attr(target_vendor = "apple", link_name = "__stdoutp")]
         pub(super) static mut stdout: *mut File;
 
+        #[cfg(windows)]
+        pub(super) fn __acrt_iob_func(index: u32) -> *mut File;
+        #[cfg(windows)]
+        pub(super) fn _wfopen(path: *const u16, mode: *const u16) -> *mut File;
+        #[cfg(not(windows))]
         pub(super) fn fopen(path: *const c_char, mode: *const c_char) -> *mut File;
         pub(super) fn fwrite(
             ptr: *const c_void,
@@ -54,16 +65,8 @@ unsafe impl Send for CFileSink {}
 
 impl CFileSink {
     fn open(path: &Path, binary: bool, large_stdio_buffer: bool) -> io::Result<Self> {
-        let path = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "alignment output path contains an interior NUL byte",
-            )
-        })?;
-        let mode: &[u8] = if binary { b"wb\0" } else { b"w\0" };
         let file =
-            NonNull::new(unsafe { cstdio::fopen(path.as_ptr(), mode.as_ptr().cast::<c_char>()) })
-                .ok_or_else(io::Error::last_os_error)?;
+            NonNull::new(open_stdio_file(path, binary)?).ok_or_else(io::Error::last_os_error)?;
 
         if large_stdio_buffer
             && unsafe {
@@ -87,8 +90,11 @@ impl CFileSink {
     }
 
     fn stdout() -> Self {
-        let file =
-            NonNull::new(unsafe { cstdio::stdout }).expect("C stdout pointer must be initialized");
+        #[cfg(windows)]
+        let stream = unsafe { cstdio::__acrt_iob_func(1) };
+        #[cfg(not(windows))]
+        let stream = unsafe { cstdio::stdout };
+        let file = NonNull::new(stream).expect("C stdout pointer must be initialized");
         Self {
             file: Some(file),
             close_on_close: false,
@@ -98,6 +104,32 @@ impl CFileSink {
     fn file(&self) -> NonNull<cstdio::File> {
         self.file.expect("C FILE must remain open until close")
     }
+}
+
+#[cfg(not(windows))]
+fn open_stdio_file(path: &Path, binary: bool) -> io::Result<*mut cstdio::File> {
+    let path = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "alignment output path contains an interior NUL byte",
+        )
+    })?;
+    let mode: &[u8] = if binary { b"wb\0" } else { b"w\0" };
+    Ok(unsafe { cstdio::fopen(path.as_ptr(), mode.as_ptr().cast::<c_char>()) })
+}
+
+#[cfg(windows)]
+fn open_stdio_file(path: &Path, binary: bool) -> io::Result<*mut cstdio::File> {
+    let mut path: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if path.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "alignment output path contains an interior NUL byte",
+        ));
+    }
+    path.push(0);
+    let mode = [u16::from(b'w'), if binary { u16::from(b'b') } else { 0 }, 0];
+    Ok(unsafe { cstdio::_wfopen(path.as_ptr(), mode.as_ptr()) })
 }
 
 impl FwriteSink for CFileSink {

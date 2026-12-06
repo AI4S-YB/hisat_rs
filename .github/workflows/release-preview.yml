@@ -1,0 +1,243 @@
+name: Release preview
+
+on:
+  workflow_dispatch:
+    inputs:
+      draft_release:
+        description: Create a draft GitHub pre-release after verification
+        type: boolean
+        default: false
+      preview_tag:
+        description: 'Preview tag for a draft, for example v0.1.0-preview.1'
+        type: string
+        required: false
+  push:
+    tags:
+      - 'v*-preview.*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-preview-${{ inputs.preview_tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  RUST_VERSION: '1.94.1'
+  LIBZ_SYS_STATIC: '1'
+  VCPKGRS_DISABLE: '1'
+
+jobs:
+  linux:
+    name: Build and verify ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            rustup_sha256: 20a06e644b0d9bd2fbdbfd52d42540bdde820ea7df86e92e533c073da0cdd43c
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            rustup_sha256: e3853c5a252fca15252d07cb23a1bdd9377a8c6f3efa01531109281ae47f841c
+    # UBI 9 provides the same glibc 2.34 baseline as Rocky Linux 9.
+    container:
+      image: registry.access.redhat.com/ubi9/ubi@sha256:dec374e05cc13ebbc0975c9f521f3db6942d27f8ccdf06b180160490eef8bdbc
+    defaults:
+      run:
+        shell: bash
+    env:
+      BUILD_TARGET: ${{ matrix.target }}
+      RUSTUP_SHA256: ${{ matrix.rustup_sha256 }}
+    steps:
+      - name: Install native build tools
+        run: |
+          dnf -y install gcc gcc-c++ git python3.12
+          dnf clean all
+      - name: Check out release source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install locked Rust toolchain
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          installer="$(mktemp)"
+          curl --fail --silent --show-error --location --retry 3 \
+            --output "$installer" "https://static.rust-lang.org/rustup/archive/1.28.2/$BUILD_TARGET/rustup-init"
+          printf '%s  %s\n' "$RUSTUP_SHA256" "$installer" | sha256sum --check
+          chmod +x "$installer"
+          "$installer" -y --profile minimal --default-toolchain none --no-modify-path
+          rm "$installer"
+          "$HOME/.cargo/bin/rustup" toolchain install "$RUST_VERSION" --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)" >> "$GITHUB_ENV"
+      - name: Build native CLI binaries
+        run: |
+          cargo "+$RUST_VERSION" fetch --locked
+          cargo "+$RUST_VERSION" build --release --locked --offline --target "$BUILD_TARGET" \
+            -p hisat2-cli --bin hisat2-build-rs --bin hisat2-rs
+      - name: Package and smoke-test extracted binaries
+        run: |
+          python3.12 scripts/package-release.py binary --target "$BUILD_TARGET" \
+            --build-dir "target/$BUILD_TARGET/release" --output release-dist
+      - name: Upload verified archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: hisat-rs-release-${{ matrix.target }}
+          path: release-dist/*
+          if-no-files-found: error
+          compression-level: 0
+
+  desktop:
+    name: Build and verify ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+          - runner: macos-15
+            target: aarch64-apple-darwin
+          - runner: windows-2022
+            target: x86_64-pc-windows-msvc
+            rustflags: '-C target-feature=+crt-static'
+    defaults:
+      run:
+        shell: bash
+    env:
+      BUILD_TARGET: ${{ matrix.target }}
+      RUSTFLAGS: ${{ matrix.rustflags }}
+    steps:
+      - name: Check out release source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install Python for packaging
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: Install locked Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)" >> "$GITHUB_ENV"
+      - name: Build native CLI binaries
+        run: |
+          cargo "+$RUST_VERSION" fetch --locked
+          cargo "+$RUST_VERSION" build --release --locked --offline --target "$BUILD_TARGET" \
+            -p hisat2-cli --bin hisat2-build-rs --bin hisat2-rs
+      - name: Package and smoke-test extracted binaries
+        run: |
+          python scripts/package-release.py binary --target "$BUILD_TARGET" \
+            --build-dir "target/$BUILD_TARGET/release" --output release-dist
+      - name: Upload verified archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: hisat-rs-release-${{ matrix.target }}
+          path: release-dist/*
+          if-no-files-found: error
+          compression-level: 0
+
+  source:
+    name: Package corresponding source and locked dependencies
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out release source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install Python for packaging
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: Install locked Rust toolchain
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal
+      - name: Create offline source archive
+        run: python scripts/package-release.py source --output release-dist
+      - name: Upload corresponding source
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: hisat-rs-release-source
+          path: release-dist/*
+          if-no-files-found: error
+          compression-level: 0
+
+  draft:
+    name: Draft GitHub pre-release
+    if: ${{ github.ref_type == 'tag' || inputs.draft_release }}
+    needs: [linux, desktop, source]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: release-dist
+          pattern: hisat-rs-release-*
+          merge-multiple: true
+      - name: Verify assets and create draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ inputs.preview_tag }}
+        run: |
+          tag="$REQUESTED_TAG"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            tag="$GITHUB_REF_NAME"
+          fi
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-preview\.[0-9]+$ ]]; then
+            echo 'A preview tag such as v0.1.0-preview.1 is required for a draft release.' >&2
+            exit 1
+          fi
+          revision="$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" --jq .sha)"
+          existing_revision=""
+          if ! existing_revision="$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha 2> tag-error.log)"; then
+            if ! grep -Eq '\(HTTP (404|422)\)' tag-error.log; then
+              cat tag-error.log >&2
+              exit 1
+            fi
+          fi
+          tag_args=()
+          if [[ -n "$existing_revision" ]]; then
+            test "$existing_revision" = "$revision"
+            tag_args+=(--verify-tag)
+          elif [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            echo 'The triggering tag could not be resolved.' >&2
+            exit 1
+          fi
+          short="${revision:0:12}"
+          for name in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-apple-darwin aarch64-apple-darwin source; do
+            test -s "release-dist/hisat-rs-$short-$name.tar.gz"
+            test -s "release-dist/hisat-rs-$short-$name.tar.gz.sha256"
+          done
+          test -s "release-dist/hisat-rs-$short-x86_64-pc-windows-msvc.zip"
+          test -s "release-dist/hisat-rs-$short-x86_64-pc-windows-msvc.zip.sha256"
+          (cd release-dist && sha256sum --check --strict ./*.sha256)
+          existing_release="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -cs --arg tag "$tag" '[.[][] | select(.tag_name == $tag)] | first // empty')"
+          if [[ -n "$existing_release" ]]; then
+            if [[ -z "$existing_revision" ]]; then
+              test "$(jq -r .target_commitish <<< "$existing_release")" = "$revision"
+            fi
+            for archive in release-dist/*; do
+              jq -e --arg name "${archive##*/}" '.assets | any(.name == $name)' <<< "$existing_release" >/dev/null
+            done
+            echo "Release $tag already exists for this commit with the full asset set."
+            exit 0
+          fi
+          cat > release-notes.md <<EOF
+          Native CLI preview built from [source commit $revision](https://github.com/$GITHUB_REPOSITORY/tree/$revision).
+
+          The five binary archives target Linux x86_64 and ARM64, macOS Intel and Apple Silicon, and Windows x64. Each includes the native Rust index builder and aligner. The build runners verified a fresh eight-member index and a paired gzip alignment using the archived binaries.
+
+          Linux builds use a glibc 2.34 baseline. The corresponding source archive includes the locked Cargo dependency source and offline build instructions. Each archive has its own SHA-256 file.
+
+          The native synthetic smoke covers the packaged command-line entry points. Full-sample and formal performance qualification are being evaluated separately.
+          EOF
+          gh release create "$tag" release-dist/* --repo "$GITHUB_REPOSITORY" --target "$revision" \
+            "${tag_args[@]}" --title "HISAT-RS $tag" --notes-file release-notes.md --draft --prerelease

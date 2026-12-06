@@ -40,14 +40,17 @@ def command(argv, directory, label, env):
                 raise SystemExit(f"{label} failed: {error}; see {directory / (label + '.stderr')}") from error
 
 
-def run_case(directory, builder, wrapper, env):
+def run_case(directory, builder, aligner, env, *, core=False):
     directory.mkdir()
     write_inputs(directory)
     command([builder, "--quiet", "-p", "2", "reference.fa", "toy"], directory, "build", env)
-    command([wrapper, "-x", "toy", "-1", "mate1.fq.gz", "-2", "mate2.fq.gz", "-p", "2", "--seed", "0",
-             "--reorder", "--no-head", "-S", "align.sam"], directory, "align", env)
+    arguments = [aligner, "-x", "toy", "-1", "mate1.fq.gz", "-2", "mate2.fq.gz", "-p", "2", "--seed", "0",
+                 "--reorder", "--no-head"]
+    sam_name = "align-é.sam" if core else "align.sam"
+    command([*arguments, "-S", sam_name], directory, "align", env)
     parts = {item.name for item in directory.glob("toy.*") if item.is_file() and item.stat().st_size > 0}
-    records = [line.split("\t") for line in (directory / "align.sam").read_text(encoding="ascii").splitlines()]
+    sam = (directory / sam_name).read_bytes().splitlines()
+    records = [line.decode("ascii").split("\t") for line in sam]
     expected = [("demo1", 101), ("demo1", 251), ("demo2", 301), ("demo2", 451)]
     if parts != PARTS or len(records) != len(expected) or any(
         len(row) < 11 or row[0] != name or not int(row[1]) & 2 or int(row[1]) & (4 | 256 | 2048)
@@ -55,13 +58,20 @@ def run_case(directory, builder, wrapper, env):
         for row, (name, position) in zip(records, expected)
     ):
         raise SystemExit(f"Unexpected index family or SAM records in {directory}")
+    if core:
+        command(arguments, directory, "align-to-stdout", env)
+        redirected = (directory / "align-to-stdout.stdout").read_bytes().splitlines()
+        if redirected != sam:
+            raise SystemExit(f"File and stdout SAM records differ in {directory}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=ROOT / "demo", help="new directory for smoke test files")
     parser.add_argument("--build-dir", type=Path, default=ROOT / "target/release", help="directory of the two Rust executables")
-    parser.add_argument("--pristine", type=Path, help="optional directory of a built upstream HISAT2 checkout")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--pristine", type=Path, help="optional directory of a built upstream HISAT2 checkout")
+    mode.add_argument("--core", action="store_true", help="run the native aligner directly, without the Perl wrapper")
     args = parser.parse_args()
     output, build = args.output.resolve(), args.build_dir.resolve(strict=True)
     env = {key: value for key, value in os.environ.items() if key not in {
@@ -69,8 +79,14 @@ def main():
     }}
     env["LC_ALL"] = "C"
     output.mkdir(parents=True)
-    run_case(output / "rust", build / "hisat2-build-rs", ROOT / "hisat2-rs-wrapper",
-             dict(env, HISAT2_RS_CORE=str(build / "hisat2-rs")))
+    suffix = ".exe" if os.name == "nt" else ""
+    aligner = build / f"hisat2-rs{suffix}"
+    builder = build / f"hisat2-build-rs{suffix}"
+    if args.core:
+        run_case(output / "rust", builder, aligner, env, core=True)
+    else:
+        run_case(output / "rust", builder, ROOT / "hisat2-rs-wrapper",
+                 dict(env, HISAT2_RS_CORE=str(aligner)))
     if args.pristine:
         pristine = args.pristine.resolve(strict=True)
         run_case(output / "cpp", pristine / "hisat2-build", pristine / "hisat2", env)

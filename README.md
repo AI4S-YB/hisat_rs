@@ -1,8 +1,10 @@
 # HISAT-RS
 
-[简体中文](README.zh-CN.md) · [Validation and benchmarks](docs/VALIDATION.md) · [GPL-3.0-or-later](LICENSE)
+[简体中文](README.zh-CN.md) · [Release downloads](https://github.com/AI4S-YB/hisat_rs/releases) · [Validation and benchmarks](docs/VALIDATION.md) · [GPL-3.0-or-later](LICENSE)
 
 HISAT-RS reimplements the HISAT2 splice-aware aligner and index builder in Rust. It builds HISAT2-format indexes from FASTA and produces SAM from single-end or paired-end reads. The alignment and indexing algorithms run in Rust. The original command wrapper and read-statistics workflow use Perl and Python, and the Rust programs use native zlib and mimalloc dependencies.
+
+The Rust port includes contributions from [CJ-Chen](https://github.com/CJ-Chen). [Authors](AUTHORS) · [GitHub contributors](https://github.com/AI4S-YB/hisat_rs/graphs/contributors)
 
 **This repository contains the December 6, 2026 source preview.** Targeted output comparisons and an independent packaging check are complete. The preview's full-sample replay and formal performance evaluation will be reported separately. The November 24 R1 remains the previously accepted scoped delivery.
 
@@ -20,6 +22,25 @@ flowchart LR
 ```
 
 The builder implements linear and selected annotated graph and repeat index families, including small and large index formats and both byte orders. It stages output before replacing an index family. The aligner loads these indexes, supports known and dynamically discovered splice sites, and can preserve output order across multiple read sources. See the [validation scope](docs/VALIDATION.md#support-boundaries) for tested combinations and known differences.
+
+## Download a native preview
+
+The GitHub Actions release workflow targets Linux x86-64 and ARM64, macOS Intel and Apple Silicon, and Windows x64. Each archive contains the Rust aligner and index builder. Both programs run directly, and the alignment core can read gzip FASTQ without the Perl wrapper. The workflow checks a fresh index family, paired gzip alignment and expected SAM record fields for both file and stdout output. [Release downloads](https://github.com/AI4S-YB/hisat_rs/releases) · [Packaging and test matrix](docs/RELEASING.md)
+
+Run the binaries from the extracted archive on Linux or macOS.
+
+```sh
+./bin/hisat2-build-rs --quiet -p 8 reference.fa reference
+./bin/hisat2-rs -x reference -1 reads_1.fq.gz -2 reads_2.fq.gz \
+  -p 8 --seed 0 --reorder -S aligned.sam
+```
+
+Run the binaries from the archive directory in PowerShell on Windows.
+
+```powershell
+.\bin\hisat2-build-rs.exe --quiet -p 8 reference.fa reference
+.\bin\hisat2-rs.exe -x reference -1 reads_1.fq.gz -2 reads_2.fq.gz -p 8 --seed 0 --reorder -S aligned.sam
+```
 
 ## Build and run on Linux
 
@@ -68,9 +89,7 @@ On the December 5 freeze, whole-reference linear construction took **194.480 s**
 
 These are six-round same-host measurements for the **December 5 binaries**. The direct-core and gzip-wrapper cases use different input and output boundaries. The XFS case includes writing and closing SAM, without `fsync`. Download the [24-row CSV](docs/linux-benchmark-2026-12-05.csv) for elapsed time, CPU time, RSS and paired intervals, or see the [full methodology](docs/VALIDATION.md#same-host-performance-2026-12-05).
 
-## Contributors, license and citation
-
-The Rust port includes contributions from [CJ-Chen](https://github.com/CJ-Chen). See [AUTHORS](AUTHORS) for project contributors and upstream credits.
+## License and citation
 
 HISAT-RS is distributed under the GNU General Public License version 3 or any later version. Upstream copyright, Bowtie 2 and suffix-sort notices are recorded in [NOTICE](NOTICE.md). The [dependency inventory](docs/DEPENDENCIES.md) lists the terms for the 23 locked crates.
 
