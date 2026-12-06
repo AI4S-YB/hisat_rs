@@ -6,7 +6,7 @@ HISAT-RS 用 Rust 重写 HISAT2 的剪接比对和索引构建核心。从 FASTA
 
 HISAT-RS 的 Rust 重写贡献者包括 [CJ-Chen](https://github.com/CJ-Chen)。 [作者名单](AUTHORS) · [GitHub 贡献者](https://github.com/AI4S-YB/hisat_rs/graphs/contributors)
 
-**本仓库提供 2026 年 12 月 6 日的源码预览。** 已完成聚焦验证和独立安装验证。该版本的完整样本复验与正式性能结果将另行更新。已验收的阶段性交付版本为 11 月 24 日 R1。
+**12 月 6 日冻结的 Linux x86-64 候选已完成全量样本复验和同机计时。** 39 个菠萝样本的输出全部与 pristine C++ 一致。按 1% 门槛，八项计时中有七项支持相对原生 R1 不退化。11 月 24 日 R1 仍为已验收的阶段性交付版本。 [验收结果与构建身份](docs/VALIDATION.md#linux-qualification-2026-12-06)
 
 ## 工作流程
 
@@ -25,7 +25,7 @@ flowchart LR
 
 ## 预编译预览
 
-发布工作流覆盖 Linux x86-64／ARM64、macOS Intel／Apple Silicon 和 Windows x64。各平台压缩包包含 Rust 比对和建库程序。它们可直接运行，Rust 比对程序直接读取 gzip FASTQ。每个平台分别检查自建索引、双端 gzip 比对的 SAM，以及输出到文件和 stdout 的两条路径。 [Release 下载](https://github.com/AI4S-YB/hisat_rs/releases) · [构建与验证矩阵](docs/RELEASING.md)
+已发布的 `v0.1.0-preview.1` 覆盖 Linux x86-64／ARM64、macOS Intel／Apple Silicon 和 Windows x64。各平台压缩包包含可直接运行的 Rust 比对和建库程序，比对程序可直接读取 gzip FASTQ。五个平台均完成原生烟测，验证了自建索引和双端 gzip 比对的 SAM 文件及 stdout。 [预览版下载](https://github.com/AI4S-YB/hisat_rs/releases/tag/v0.1.0-preview.1) · [五平台验证](https://github.com/AI4S-YB/hisat_rs/actions/runs/47629600531)
 
 Linux 或 macOS 解压后，以下命令从包目录中运行。
 
@@ -72,6 +72,7 @@ python3 scripts/smoke.py
 
 | 版本 | 数据或场景 | 核验结果 |
 | --- | --- | --- |
+| **12 月 6 日 Linux 冻结候选** | 39 个完整菠萝样本 | 996,706,501 对 reads、1,993,413,002 条主记录。39 份有序无头 SAM 共 1,028,438,301,634 字节，SAM、stdout 和 stderr 均匹配同机 C++。 |
 | **12 月 6 日源码预览** | 整菠萝线性与注释图 | 两组各八件索引均与 pristine C++ 原样一致。 |
 | 12 月 6 日源码预览 | 线性双端 gzip，200 万对 | 400 万条主记录，完整无头 SAM、stdout 和 stderr 一致。 |
 | 12 月 6 日源码预览 | 图索引比对，三个样本各 5 万对 | 三组完整无头 SAM、stdout 和 stderr 一致。 |
@@ -81,13 +82,19 @@ python3 scripts/smoke.py
 
 ## 同机性能
 
+### 12 月 6 日 Linux 正式计时
+
+八项工作负载共 **180 次成功运行、144 次计分**。整菠萝线性建库的耗时中位数，候选、原生 R1 和 C++ 分别为 **200.015／253.635／113.135 秒**。三项直接调用比对核心的耗时比 C++ 多 **20.36%–28.46%**，两项 gzip 包装器用例的耗时比 C++ 少 **5.17%–5.78%**。整参考注释图建库在 1% 不退化门槛下证据不足。这些成绩归属本轮冻结的 Linux 验收程序。 [八项计时、方法与构建哈希](docs/VALIDATION.md#linux-qualification-2026-12-06)
+
+### 12 月 5 日历史计时
+
 ![12 月 5 日冻结版和原生 R1 相对同机 C++ 的八项耗时倍率](docs/linux-benchmark-2026-12-05.png)
 
 12 月 5 日冻结版的整菠萝线性建库耗时中位数为 **194.480 秒**，原生 R1 为 **254.685 秒**，pristine C++ 为 **112.270 秒**。三项直入 core 的比对耗时比 C++ 多 **20.69%–28.87%**。正常 gzip 包装器写实际 XFS SAM 时，Rust 冻结版／原生 R1／C++ 分别为 **32.875／32.835／34.555 秒**。两种比对入口的输入输出边界不同，应按配置阅读。
 
-八项在同一台 Linux 主机各做六轮交错计时，XFS 用例计入写入与关闭。目录中的 [CSV](docs/linux-benchmark-2026-12-05.csv) 提供 wall、CPU、RSS 和配对区间。这些成绩属于 **12 月 5 日冻结程序**。9 月 PGO 的芒果双参考 40/40 结果也单列于[历史核验](docs/VALIDATION.md#historical-records)，本次源码预览的正式计时另立结果。
+八项在同一台 Linux 主机各做六轮交错计时，XFS 用例计入写入与关闭。这些成绩属于 **12 月 5 日冻结程序**，可在 CSV 中查阅 wall、CPU、RSS 和配对区间。9 月 PGO 的芒果双参考 40/40 结果按当时版本归档。 [12 月 5 日 CSV](docs/linux-benchmark-2026-12-05.csv) · [历史核验](docs/VALIDATION.md#historical-records)
 
-已知边界包括原版四项 p8/DCV4 超时、默认建库诊断和带头 SAM 命令路径的差异、整豌豆注释图容量，以及原版比对和建库的完整参数覆盖。R1 的批准例外限定于 R1。
+本轮完整 Cargo 工作区退出码为 101，记录 2,018 通过、2 失败、1 忽略。线性建库差分有四组同参数 C++ p8/DCV4 超时，另一条源码断言经测试修订后已独立通过。整豌豆注释图容量和完整参数覆盖仍待验证，默认建库诊断和带头 SAM 命令路径存在已知差异。R1 的批准例外限定于 R1。 [验证范围与门禁](docs/VALIDATION.md#linux-qualification-2026-12-06)
 
 ## 许可证
 

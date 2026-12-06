@@ -6,7 +6,7 @@ HISAT-RS reimplements the HISAT2 splice-aware aligner and index builder in Rust.
 
 The Rust port includes contributions from [CJ-Chen](https://github.com/CJ-Chen). [Authors](AUTHORS) · [GitHub contributors](https://github.com/AI4S-YB/hisat_rs/graphs/contributors)
 
-**This repository contains the December 6, 2026 source preview.** Targeted output comparisons and an independent packaging check are complete. The preview's full-sample replay and formal performance evaluation will be reported separately. The November 24 R1 remains the previously accepted scoped delivery.
+**The December 6 Linux x86-64 candidate completed its full-sample replay and same-host benchmarks.** All 39 pineapple samples matched the pristine C++ outputs. Seven of eight timed workloads supported non-regression against native R1 under the 1% criterion. November 24 R1 remains the accepted scoped delivery. [Qualification results and build identifiers](docs/VALIDATION.md#linux-qualification-2026-12-06)
 
 ## How it fits together
 
@@ -25,7 +25,7 @@ The builder implements linear and selected annotated graph and repeat index fami
 
 ## Download a native preview
 
-The GitHub Actions release workflow targets Linux x86-64 and ARM64, macOS Intel and Apple Silicon, and Windows x64. Each archive contains the Rust aligner and index builder. Both programs run directly, and the alignment core can read gzip FASTQ without the Perl wrapper. The workflow checks a fresh index family, paired gzip alignment and expected SAM record fields for both file and stdout output. [Release downloads](https://github.com/AI4S-YB/hisat_rs/releases) · [Packaging and test matrix](docs/RELEASING.md)
+The published `v0.1.0-preview.1` archives cover Linux x86-64 and ARM64, macOS Intel and Apple Silicon, and Windows x64. Each archive contains the Rust aligner and index builder. Both programs run directly, and the alignment core can read gzip FASTQ without the Perl wrapper. All five packages passed native smoke tests for index construction and paired gzip SAM output to a file and stdout. [Preview downloads](https://github.com/AI4S-YB/hisat_rs/releases/tag/v0.1.0-preview.1) · [Five-platform verification](https://github.com/AI4S-YB/hisat_rs/actions/runs/47629600531)
 
 Run the binaries from the extracted archive on Linux or macOS.
 
@@ -72,6 +72,7 @@ You can pass a HISAT2 splice-site file with `--known-splicesite-infile sites.ss`
 
 | Source or binary | Workload | Result |
 | --- | --- | --- |
+| **December 6 frozen Linux candidate** | 39 full pineapple samples | 996,706,501 read pairs and 1,993,413,002 primary records. All 39 ordered headerless SAM files (1,028,438,301,634 bytes total), stdout and stderr matched the same-host C++ outputs. |
 | **December 6 source preview** | Whole pineapple reference, linear and annotated graph | Each of the two eight-file index families matched pristine C++ byte for byte. |
 | December 6 source preview | Linear paired gzip, 2,000,000 pairs | 4,000,000 primary records. Complete headerless SAM, stdout and stderr matched. |
 | December 6 source preview | Annotated graph, three samples × 50,000 pairs | Complete headerless SAM, stdout and stderr matched in all three comparisons. |
@@ -79,9 +80,15 @@ You can pass a HISAT2 splice-site file with `--known-splicesite-infile sites.ss`
 | December 6 package preview | Relocated installation, 100 FASTA pairs and 100 gzip FASTQ pairs | Each run matched 13 C++ files. Both Rust binaries were reproduced byte for byte from the package source and locked dependencies. |
 | **December 5 frozen build** | 39 full pineapple samples | 996,706,501 read pairs, 1,993,413,002 primary records and 1,028,438,301,634 SAM bytes verified. All 39 complete ordered headerless SAM files, stdout and stderr matched same-host C++. |
 
-The [validation report](docs/VALIDATION.md) records the historical R1 and mango PGO results, workload definitions, binary hashes and known failures. The four pristine C++ p8/DCV4 authority timeouts and the remaining whole-pea annotated graph capacity test are open for the new preview.
+The full Cargo workspace run recorded exit 101, with 2,018 tests passed, two failed and one ignored. Four same-parameter C++ p8/DCV4 cases timed out in the linear builder differential. A separate source assertion passed in isolation after a test-only revision. Whole-pea annotated graph capacity and full upstream CLI coverage remain open. [Validation report](docs/VALIDATION.md)
 
 ## Same-host performance
+
+### December 6 Linux qualification
+
+All eight workloads completed, with **180 successful runs** and **144 scored runs**. The candidate's median whole-reference linear build took **200.015 s**, compared with **253.635 s** for native R1 and **113.135 s** for pristine C++. The three direct-core alignments took **20.36–28.46%** more wall time than C++. The two gzip-wrapper cases took **5.17–5.78%** less wall time than C++. Whole-reference annotated graph construction had insufficient evidence at the 1% non-regression threshold. These results apply to the frozen Linux qualification binaries. [Eight-workload table, method and SHA-256 identifiers](docs/VALIDATION.md#linux-qualification-2026-12-06)
+
+### December 5 historical benchmark
 
 ![Median wall time of Rust R1 and the December 5 Rust freeze relative to C++ for eight workloads](docs/linux-benchmark-2026-12-05.png)
 

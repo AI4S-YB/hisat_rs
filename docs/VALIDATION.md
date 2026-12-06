@@ -19,9 +19,38 @@ Corresponding index files were compared independently. Representative tests buil
 | Temporary splice sites | 19 targeted worker tests, single-source p8 and controlled cross-source replay | Single-source p8 SAM, novel sites and the two standard streams matched C++ p8. The cross-source Rust p8 output matched the complete C++ p1 reference on that fixture. |
 | Install and rebuild | 1 Mb reference, 100 pairs each with FASTA and gzip FASTQ, 23 locked crates | Each installed workflow matched eight index files, SAM and both streams from build and align, for 13 file comparisons. An offline rebuild from the preview package reproduced both ELF files byte for byte using the recorded build inputs. |
 
-The full 39-sample and formal performance protocols for this preview are separate and will be reported in a subsequent update. The table describes completed focused checks.
+The full-sample replay and formal benchmarks used the frozen Linux executables from this qualification. [Full results and build identifiers](#linux-qualification-2026-12-06)
 
-### December 5 frozen build
+## Linux qualification, 2026-12-06
+
+The full-sample replay and same-host benchmarks ran on Rocky Linux 9.6 x86-64 and concluded on December 7, 2026 at 04:01 China Standard Time. The candidate used Rust 1.94.1 and the locked Cargo dependencies. The builder SHA-256 starts with `be400246d1da` and the aligner SHA-256 starts with `c369de7f73b8`. The independently built `v0.1.0-preview.1` downloads have their own five-platform build and smoke-test records. [Full SHA-256 identifiers](#artifact-identifiers) · [Release verification](https://github.com/AI4S-YB/hisat_rs/actions/runs/47629600531)
+
+### Full-sample replay
+
+The candidate used its own eight-file linear pineapple index. It completed **39/39** samples, covering **996,706,501 read pairs**, **1,993,413,002 primary records** and **1,028,438,301,634 bytes** of ordered headerless SAM. The audit checked SAM SHA-256 values computed during execution and confirmed the archived files' identities and lengths. All SAM, stdout and stderr outputs matched the corresponding same-host C++ outputs. Replay was a correctness check.
+
+### Same-host performance, 2026-12-06
+
+Eight `-p 8` workloads used pristine C++, native R1 and the frozen candidate on the same Linux host. Six interleaved scored rounds per workload produced 144 scored runs, out of 180 successful runs in total. The table reports median wall-clock seconds. All five alignment workloads processed two million pairs per run. The direct-core cases read decompressed FASTQ. The wrapper cases include gzip decoding, and the XFS case includes writing and closing an actual SAM file.
+
+| Workload | Pristine C++ (s) | Native R1 (s) | Dec 6 Rust (s) | 1% non-regression vs R1 |
+| --- | ---: | ---: | ---: | --- |
+| First contig, linear index | 4.575 | 9.180 | 6.640 | Supported |
+| Whole reference, linear index | 113.135 | 253.635 | 200.015 | Supported |
+| Whole reference, annotated graph index | 376.685 | 533.460 | 526.875 | Inconclusive |
+| Sample A, direct core to `/dev/null` | 29.320 | 37.715 | 37.665 | Supported |
+| Sample B, direct core to `/dev/null` | 21.070 | 25.400 | 25.360 | Supported |
+| Sample C, direct core to `/dev/null` | 24.070 | 29.815 | 29.720 | Supported |
+| Sample C, gzip wrapper to `/dev/null` | 33.760 | 31.810 | 31.810 | Supported |
+| Sample C, gzip wrapper to XFS SAM | 34.900 | 33.035 | 33.095 | Supported |
+
+The 1% classification uses the upper bounds of paired 95% wall and CPU time ratios and the maximum process RSS ratio against R1. Seven workloads supported non-regression. The annotated graph's candidate/R1 paired intervals were **0.9742–1.0146** for wall and **0.9700–1.0345** for CPU time, yielding an inconclusive result. The XFS workload retained 21 SAM files totaling 41,008,377,564 bytes. SAM, stdout and stderr each underwent 20 direct byte comparisons.
+
+### Workspace test outcomes
+
+The full Cargo workspace recorded **2,018 passed, 2 failed and 1 ignored**, with exit 101. The separate release builder suite recorded **7 passed and 1 failed**, also with exit 101. Both suites recorded the same four pristine C++ timeouts in the linear builder differential at `-p 8`, `--bmax 179` and `--dcv 4`. The C++ results for those four configurations remain open for this candidate. The corresponding historical exception applies to November 24 R1. The other workspace failure was a source assertion tied to a literal code fragment. A test-only revision passed in isolation. The original workspace result is retained. All 13 targeted source checks, the demo and both release multi-source checks passed.
+
+## December 5 frozen build
 
 - **Pineapple, linear:** 39 of 39 complete paired samples, 996,706,501 read pairs and 1,993,413,002 primary records. The complete ordered headerless SAM output comprised 1,028,438,301,634 bytes. All 39 raw SAM, stdout and stderr comparisons matched. Early attempts stopped under host protection and an interrupted sample was rerun. The successful reconciliation preserved the original attempts.
 - **Pineapple, annotated graph:** whole-reference eight-file index families matched. Three 50,000-pair selections produced identical headerless SAM and stderr.
@@ -78,13 +107,15 @@ Source-only worker tests run with `cargo +1.94.1 test --locked -p hisat2-cli --l
 
 ## Artifact identifiers
 
-These SHA-256 identifiers refer to the evaluation artifacts described above. A fresh build from Git can embed different build metadata. The public CSV contains the benchmark results without host paths and private sample names.
+These SHA-256 identifiers refer to the evaluation artifacts described above. A fresh build from Git can embed different build metadata. The December 5 CSV publishes timings using workload aliases.
 
 | Evidence item | SHA-256 |
 | --- | --- |
-| December 6 preview builder ELF | `be400246d1da7bb9395a7a861ae16102ab8badf88438e48403cad1cfb1f5caf9` |
-| December 6 preview aligner ELF | `c369de7f73b8207b04877141f6680c697ae0922bdb84af93ce03113edba67c76` |
+| December 6 Linux qualification builder ELF | `be400246d1da7bb9395a7a861ae16102ab8badf88438e48403cad1cfb1f5caf9` |
+| December 6 Linux qualification aligner ELF | `c369de7f73b8207b04877141f6680c697ae0922bdb84af93ce03113edba67c76` |
 | December 6 package audit | `cc7abce69f6a7db2e3b43b7b39e36ca53ec51e71a3a76b8326a47f828c431d68` |
+| December 6 full-sample replay audit | `f0d4e782982be57f4bc134e75ae69d6f6c710b3bbd6476a12086ff1e2c02f83a` |
+| December 6 same-host timing audit | `e0c9a44e63f0b6dfcd4472935d0b02553e8e6c38e2fcdbf3f3140430eb37bd06` |
 | December 5 frozen builder ELF | `8285d5e994c823ad1cde1f332052eb197a84af070476bb6d21c32af9f89fba6b` |
 | December 5 frozen aligner ELF | `2b2b0b260436d877313f38ad635d9b5f1de4c79d497ca5a822c32ff2ffe01c4c` |
 | December 5 full-file and timing audit | `93cb7b083b46047e6b00a70d935100ef9d603bf4f128fe23155f657a1b98eabb` |
