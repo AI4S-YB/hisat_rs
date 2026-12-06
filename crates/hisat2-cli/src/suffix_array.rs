@@ -133,6 +133,12 @@ pub trait DnaText: fmt::Debug + Send + Sync {
     fn len(&self) -> usize;
     fn base(&self, index: usize) -> u8;
 
+    /// Whether every base is a two-bit code (`0..=3`). Only then does a packed
+    /// integer key order equal-length prefixes exactly like per-base comparison.
+    fn is_two_bit(&self) -> bool {
+        false
+    }
+
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -239,6 +245,10 @@ impl DnaText for PackedDnaString {
     fn base(&self, index: usize) -> u8 {
         assert!(index < self.len);
         ((self.words[index >> 4] >> ((index & 15) << 1)) & 3) as u8
+    }
+
+    fn is_two_bit(&self) -> bool {
+        true
     }
 }
 
@@ -1584,33 +1594,66 @@ fn fill_unsorted_block(
         };
         let mut lower_state = SuffixComparisonState::default();
         let mut upper_state = SuffixComparisonState::default();
+        // Two suffixes that both have `PREFIX_KEY_BASES` real bases and differ
+        // inside them are ordered by their packed prefix keys alone. Only equal
+        // keys, and suffixes too close to the text end, need the streaming
+        // comparison; its state stays a valid Z-box when calls are skipped.
+        let keyed_suffixes = prefix_keyed_suffix_count(text);
+        let prefix_key =
+            |suffix: u64| (suffix < keyed_suffixes).then(|| prefix_key_at(text, suffix));
+        let lower_key = lower_sample.and_then(prefix_key);
+        let upper_key = upper_sample.and_then(prefix_key);
+        let mut rolling_key = 0u64;
         for suffix in 0..text_len {
+            let suffix_key = if suffix < keyed_suffixes {
+                rolling_key = if suffix == 0 {
+                    prefix_key_at(text, 0)
+                } else {
+                    (rolling_key << 2)
+                        | u64::from(text.base(suffix as usize + PREFIX_KEY_BASES - 1))
+                };
+                Some(rolling_key)
+            } else {
+                None
+            };
             if Some(suffix) == lower_sample || Some(suffix) == upper_sample {
                 continue;
             }
-            if let Some(upper) = upper_sample
-                && !streaming_suffix_cmp(
-                    text,
-                    difference_cover,
-                    upper,
-                    suffix,
-                    &mut upper_state,
-                    &upper_z,
-                )?
-            {
-                continue;
+            if let Some(upper) = upper_sample {
+                let below_upper = match (suffix_key, upper_key) {
+                    (Some(suffix_key), Some(upper_key)) if suffix_key != upper_key => {
+                        suffix_key < upper_key
+                    }
+                    _ => streaming_suffix_cmp(
+                        text,
+                        difference_cover,
+                        upper,
+                        suffix,
+                        &mut upper_state,
+                        &upper_z,
+                    )?,
+                };
+                if !below_upper {
+                    continue;
+                }
             }
-            if let Some(lower) = lower_sample
-                && streaming_suffix_cmp(
-                    text,
-                    difference_cover,
-                    lower,
-                    suffix,
-                    &mut lower_state,
-                    &lower_z,
-                )?
-            {
-                continue;
+            if let Some(lower) = lower_sample {
+                let below_lower = match (suffix_key, lower_key) {
+                    (Some(suffix_key), Some(lower_key)) if suffix_key != lower_key => {
+                        suffix_key < lower_key
+                    }
+                    _ => streaming_suffix_cmp(
+                        text,
+                        difference_cover,
+                        lower,
+                        suffix,
+                        &mut lower_state,
+                        &lower_z,
+                    )?,
+                };
+                if below_lower {
+                    continue;
+                }
             }
             if output.len() == expected_members {
                 return Err(SuffixArrayBuildError::InvalidBlockwiseMembership);
@@ -1622,6 +1665,29 @@ fn fill_unsorted_block(
         return Err(SuffixArrayBuildError::InvalidBlockwiseMembership);
     }
     Ok(upper_sample.unwrap_or(text_len))
+}
+
+/// Bases packed into one `u64` suffix prefix key, most significant base first.
+const PREFIX_KEY_BASES: usize = 32;
+
+/// Number of leading suffixes that have a full prefix key, or zero when the
+/// text cannot be keyed.
+fn prefix_keyed_suffix_count(text: &(impl DnaText + ?Sized)) -> u64 {
+    if !text.is_two_bit() {
+        return 0;
+    }
+    text.len()
+        .checked_sub(PREFIX_KEY_BASES - 1)
+        .map_or(0, |count| count as u64)
+}
+
+/// Key of the `PREFIX_KEY_BASES` bases at `suffix`; integer order equals
+/// lexicographic order. The caller checks `suffix < prefix_keyed_suffix_count`.
+fn prefix_key_at(text: &(impl DnaText + ?Sized), suffix: u64) -> u64 {
+    let start = suffix as usize;
+    (0..PREFIX_KEY_BASES).fold(0u64, |key, offset| {
+        (key << 2) | u64::from(text.base(start + offset))
+    })
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -3714,8 +3780,27 @@ fn bucket_statistics_range(
         .ok_or(SuffixArrayBuildError::AllocationOverflow)?;
     let mut sizes = zeroed_vec::<u64>(bucket_count)?;
     let mut representatives = zeroed_vec::<Option<u64>>(bucket_count)?;
+    // Most probes are decided by packed prefix keys; see `fill_unsorted_block`.
+    let keyed_suffixes = prefix_keyed_suffix_count(text);
+    let mut sample_keys = zeroed_vec::<Option<u64>>(samples.len())?;
+    for (key, &sample) in sample_keys.iter_mut().zip(samples) {
+        *key = (sample < keyed_suffixes).then(|| prefix_key_at(text, sample));
+    }
+    let mut rolling_key = 0u64;
     for suffix in begin..end {
-        let Some(bucket) = binary_sa_search(text, suffix, samples)? else {
+        let suffix_key = if (suffix as u64) < keyed_suffixes {
+            rolling_key = if suffix == begin {
+                prefix_key_at(text, suffix as u64)
+            } else {
+                (rolling_key << 2) | u64::from(text.base(suffix + PREFIX_KEY_BASES - 1))
+            };
+            Some(rolling_key)
+        } else {
+            None
+        };
+        let Some(bucket) =
+            binary_sa_search_with_keys(text, suffix, samples, suffix_key, &sample_keys)?
+        else {
             continue;
         };
         sizes[bucket] = sizes[bucket]
@@ -3734,6 +3819,19 @@ fn binary_sa_search(
     text: &(impl DnaText + ?Sized),
     query: usize,
     samples: &[u64],
+) -> Result<Option<usize>, SuffixArrayBuildError> {
+    binary_sa_search_with_keys(text, query, samples, None, &[])
+}
+
+/// `binary_sa_search` with optional packed prefix keys for the query and for
+/// each sample. A probe whose two keys differ is ordered by the keys alone;
+/// leaving the LCP bounds untouched there keeps them valid lower bounds.
+fn binary_sa_search_with_keys(
+    text: &(impl DnaText + ?Sized),
+    query: usize,
+    samples: &[u64],
+    query_key: Option<u64>,
+    sample_keys: &[Option<u64>],
 ) -> Result<Option<usize>, SuffixArrayBuildError> {
     let mut left_lcp = 0usize;
     let mut right_lcp = 0usize;
@@ -3757,6 +3855,17 @@ fn binary_sa_search(
         }
         if suffix >= text.len() || query >= text.len() {
             return Err(SuffixArrayBuildError::InvalidSamplePlan);
+        }
+        if let (Some(query_key), Some(sample_key)) =
+            (query_key, sample_keys.get(middle - 1).copied().flatten())
+            && sample_key != query_key
+        {
+            if sample_key < query_key {
+                left = middle;
+            } else {
+                right = middle;
+            }
+            continue;
         }
         let mut lcp = left_lcp.min(right_lcp);
         while suffix + lcp < text.len()
@@ -3987,6 +4096,62 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// The packed-key shortcuts must not change any membership or sample plan:
+    /// a `PackedDnaString` (keyed) has to agree with the same bases as `[u8]`
+    /// (per-base comparison only), including on repeats longer than one key
+    /// and on suffixes that end inside the last key.
+    #[test]
+    fn packed_prefix_keys_match_per_base_blockwise_plans() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut texts: Vec<Vec<u8>> = Vec::new();
+        for len in [1usize, 31, 32, 33, 64, 65, 700] {
+            texts.push((0..len).map(|_| (next() & 3) as u8).collect());
+        }
+        // Long exact repeats: every 32-base key recurs, forcing the fallback.
+        let unit: Vec<u8> = (0..41).map(|_| (next() & 3) as u8).collect();
+        texts.push(unit.iter().copied().cycle().take(600).collect());
+        texts.push(vec![3; 200]);
+        texts.push(vec![0; 97]);
+        // Near-repeats that first differ beyond one key, and a text whose tail
+        // repeats its head so short suffixes share prefixes with keyed ones.
+        let mut near = unit.iter().copied().cycle().take(500).collect::<Vec<u8>>();
+        for position in [77usize, 201, 340, 499] {
+            near[position] = (near[position] + 1) & 3;
+        }
+        texts.push(near);
+        let mut tail = (0..300).map(|_| (next() & 3) as u8).collect::<Vec<u8>>();
+        let head = tail[..45].to_vec();
+        tail.extend_from_slice(&head);
+        texts.push(tail);
+
+        for text in &texts {
+            let packed = PackedDnaString::from_bases(text).unwrap();
+            assert!(packed.is_two_bit() && !text.as_slice().is_two_bit());
+            for period in [4u32, 64, 1024] {
+                for bucket_size in [2u64, 9, 41, 258] {
+                    let options = BlockwiseMembershipOptions {
+                        format: IndexFormat::Small,
+                        bucket_size,
+                        period,
+                        seed: 0,
+                    };
+                    assert_eq!(
+                        plan_blockwise_memberships(&packed, options),
+                        plan_blockwise_memberships(text.as_slice(), options),
+                        "len={} period={period} bucket={bucket_size}",
+                        text.len()
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn public_block_sort_preserves_validation_order_and_empty_slice_checks() {

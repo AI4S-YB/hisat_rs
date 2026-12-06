@@ -3608,12 +3608,12 @@ impl<T: DnaText> ReferenceIndexImage<T> {
                         .and_then(|value| value.checked_add(side_byte))
                         .and_then(|value| value.checked_mul(4))
                         .and_then(|value| value.checked_add(bit_pair))
-                        .ok_or(ReferenceBuildError::LengthOverflow)?;
+                        .ok_or_else(|| ReferenceBuildError::LengthOverflow)?;
                     let mut bwt_char = 0usize;
                     let mut count = true;
                     if row < linear_len {
-                        let suffix =
-                            next_suffix()?.ok_or(ReferenceBuildError::InvalidSuffixArray)?;
+                        let suffix = next_suffix()?
+                            .ok_or_else(|| ReferenceBuildError::InvalidSuffixArray)?;
                         let suffix = usize::try_from(suffix)
                             .map_err(|_| ReferenceBuildError::InvalidSuffixArray)?;
                         if suffix >= linear_len {
@@ -3640,7 +3640,7 @@ impl<T: DnaText> ReferenceIndexImage<T> {
                             bwt_char = text.base(suffix - 1) as usize;
                             base_counts[bwt_char] = base_counts[bwt_char]
                                 .checked_add(1)
-                                .ok_or(ReferenceBuildError::LengthOverflow)?;
+                                .ok_or_else(|| ReferenceBuildError::LengthOverflow)?;
                         }
 
                         let suffix_len = joined_len - suffix;
@@ -3651,7 +3651,7 @@ impl<T: DnaText> ReferenceIndexImage<T> {
                                 suffix_prefix = suffix_prefix
                                     .checked_shl(2)
                                     .and_then(|value| value.checked_add(base as usize))
-                                    .ok_or(ReferenceBuildError::LengthOverflow)?;
+                                    .ok_or_else(|| ReferenceBuildError::LengthOverflow)?;
                             }
                             #[cfg(debug_assertions)]
                             {
@@ -3662,18 +3662,18 @@ impl<T: DnaText> ReferenceIndexImage<T> {
                             }
                             let entry = suffix_prefix
                                 .checked_add(1)
-                                .ok_or(ReferenceBuildError::LengthOverflow)?;
+                                .ok_or_else(|| ReferenceBuildError::LengthOverflow)?;
                             let count = ftab[entry]
                                 .into_u64()
                                 .checked_add(1)
-                                .ok_or(ReferenceBuildError::LengthOverflow)?;
-                            ftab[entry] = I::from_u64(count).ok_or(
+                                .ok_or_else(|| ReferenceBuildError::LengthOverflow)?;
+                            ftab[entry] = I::from_u64(count).ok_or_else(|| {
                                 ReferenceBuildError::IndexWordOverflow {
                                     field: "linear GFM ftab count",
                                     value: count,
                                     format: self.options.format,
-                                },
-                            )?;
+                                }
+                            })?;
                             if absorb_count != 0 {
                                 absorb_ftab[suffix_prefix] = absorb_count;
                                 absorb_count = 0;
@@ -3700,13 +3700,13 @@ impl<T: DnaText> ReferenceIndexImage<T> {
                             )?;
                             sampled_offsets_written = sampled_offsets_written
                                 .checked_add(1)
-                                .ok_or(ReferenceBuildError::LengthOverflow)?;
+                                .ok_or_else(|| ReferenceBuildError::LengthOverflow)?;
                         }
                     }
                     if count {
                         occurrence[bwt_char] = occurrence[bwt_char]
                             .checked_add(1)
-                            .ok_or(ReferenceBuildError::LengthOverflow)?;
+                            .ok_or_else(|| ReferenceBuildError::LengthOverflow)?;
                     }
                     packed |= (bwt_char as u8) << (bit_pair * 2);
                 }
@@ -11240,6 +11240,10 @@ impl<T: DnaText + ?Sized> DnaText for DnaTextWindow<'_, T> {
     fn base(&self, index: usize) -> u8 {
         assert!(index < self.len);
         self.text.base(self.start + index)
+    }
+
+    fn is_two_bit(&self) -> bool {
+        self.text.is_two_bit()
     }
 }
 
