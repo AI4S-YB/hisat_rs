@@ -1,4 +1,5 @@
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const UNCAT_CAT: usize = 0;
 pub const EBWT_CAT: usize = 1;
@@ -12,58 +13,62 @@ pub const DEBUG_CAT: usize = 10;
 
 const CATEGORY_COUNT: usize = 256;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// C++ `gMemTally`. Every worker updates it several times per read, so the
+/// counters are atomics rather than fields behind one lock: with many threads
+/// the lock was the busiest object in the aligner. Each counter still takes
+/// exactly the values a lock would give it in some order of the same calls,
+/// and one thread sees the same values as before.
 struct MemoryTallyState {
-    totals: [u64; CATEGORY_COUNT],
-    total: u64,
-    peaks: [u64; CATEGORY_COUNT],
-    peak: u64,
+    totals: [AtomicU64; CATEGORY_COUNT],
+    total: AtomicU64,
+    peaks: [AtomicU64; CATEGORY_COUNT],
+    peak: AtomicU64,
 }
 
-impl Default for MemoryTallyState {
-    fn default() -> Self {
-        Self {
-            totals: [0; CATEGORY_COUNT],
-            total: 0,
-            peaks: [0; CATEGORY_COUNT],
-            peak: 0,
-        }
+static STATE: MemoryTallyState = MemoryTallyState {
+    totals: [const { AtomicU64::new(0) }; CATEGORY_COUNT],
+    total: AtomicU64::new(0),
+    peaks: [const { AtomicU64::new(0) }; CATEGORY_COUNT],
+    peak: AtomicU64::new(0),
+};
+
+/// Raises a peak to `value`. Peaks move rarely, and reading first leaves the
+/// cache line shared between threads when there is nothing to write.
+fn raise_peak(peak: &AtomicU64, value: u64) {
+    if peak.load(Ordering::Relaxed) < value {
+        peak.fetch_max(value, Ordering::Relaxed);
     }
 }
 
-fn state() -> &'static Mutex<MemoryTallyState> {
-    static STATE: OnceLock<Mutex<MemoryTallyState>> = OnceLock::new();
-    STATE.get_or_init(|| Mutex::new(MemoryTallyState::default()))
-}
-
 pub fn add(category: usize, amount: u64) {
-    let mut state = state().lock().unwrap();
-    state.totals[category] = state.totals[category].wrapping_add(amount);
-    state.total = state.total.wrapping_add(amount);
-    state.peaks[category] = state.peaks[category].max(state.totals[category]);
-    state.peak = state.peak.max(state.total);
+    let category_total = STATE.totals[category]
+        .fetch_add(amount, Ordering::Relaxed)
+        .wrapping_add(amount);
+    let total = STATE
+        .total
+        .fetch_add(amount, Ordering::Relaxed)
+        .wrapping_add(amount);
+    raise_peak(&STATE.peaks[category], category_total);
+    raise_peak(&STATE.peak, total);
 }
 
 pub fn delete(category: usize, amount: u64) {
-    let mut state = state().lock().unwrap();
-    assert!(state.totals[category] >= amount);
-    assert!(state.total >= amount);
-    state.totals[category] -= amount;
-    state.total -= amount;
+    assert!(STATE.totals[category].fetch_sub(amount, Ordering::Relaxed) >= amount);
+    assert!(STATE.total.fetch_sub(amount, Ordering::Relaxed) >= amount);
 }
 
 pub fn peaks() -> [u64; 9] {
-    let state = state().lock().unwrap();
+    let peak = |category: usize| STATE.peaks[category].load(Ordering::Relaxed);
     [
-        state.peak,
-        state.peaks[UNCAT_CAT],
-        state.peaks[EBWT_CAT],
-        state.peaks[CACHE_CAT],
-        state.peaks[RESOLVE_CAT],
-        state.peaks[ALIGN_CAT],
-        state.peaks[DP_CAT],
-        state.peaks[MISC_CAT],
-        state.peaks[DEBUG_CAT],
+        STATE.peak.load(Ordering::Relaxed),
+        peak(UNCAT_CAT),
+        peak(EBWT_CAT),
+        peak(CACHE_CAT),
+        peak(RESOLVE_CAT),
+        peak(ALIGN_CAT),
+        peak(DP_CAT),
+        peak(MISC_CAT),
+        peak(DEBUG_CAT),
     ]
 }
 
@@ -242,6 +247,25 @@ impl Drop for MemoryAllocation {
 mod tests {
     use super::*;
 
+    /// The counters at one moment, read without holding anything.
+    struct Snapshot {
+        totals: Vec<u64>,
+        peaks: Vec<u64>,
+    }
+
+    fn snapshot() -> Snapshot {
+        let read = |counters: &[AtomicU64]| -> Vec<u64> {
+            counters
+                .iter()
+                .map(|counter| counter.load(Ordering::Relaxed))
+                .collect()
+        };
+        Snapshot {
+            totals: read(&STATE.totals),
+            peaks: read(&STATE.peaks),
+        }
+    }
+
     #[test]
     fn add_delete_and_peak_semantics_match_pristine_memory_tally() {
         let category = 200;
@@ -249,7 +273,7 @@ mod tests {
         add(category, 5);
         delete(category, 9);
         add(category, 4);
-        let state = state().lock().unwrap();
+        let state = snapshot();
         assert_eq!(state.totals[category], 7);
         assert_eq!(state.peaks[category], 12);
         drop(state);
@@ -262,18 +286,18 @@ mod tests {
         let mut allocation = MemoryAllocation::allocate(category, 128);
         allocation.replace_without_copy(257);
 
-        let tally = state().lock().unwrap();
+        let tally = snapshot();
         assert_eq!(tally.totals[category], 257);
         assert_eq!(tally.peaks[category], 257);
         drop(tally);
 
         allocation.replace(514);
-        let tally = state().lock().unwrap();
+        let tally = snapshot();
         assert_eq!(tally.totals[category], 514);
         assert_eq!(tally.peaks[category], 771);
         drop(tally);
         drop(allocation);
-        assert_eq!(state().lock().unwrap().totals[category], 0);
+        assert_eq!(snapshot().totals[category], 0);
     }
 
     #[test]
@@ -284,14 +308,14 @@ mod tests {
         assert_eq!(old, 7);
         assert_eq!(allocation.amount(), 19);
         {
-            let tally = state().lock().unwrap();
+            let tally = snapshot();
             assert_eq!(tally.totals[category], 26);
             assert_eq!(tally.peaks[category], 26);
         }
         allocation.finish_copy_replacement(old);
-        assert_eq!(state().lock().unwrap().totals[category], 19);
+        assert_eq!(snapshot().totals[category], 19);
         drop(allocation);
-        assert_eq!(state().lock().unwrap().totals[category], 0);
+        assert_eq!(snapshot().totals[category], 0);
     }
 
     #[test]
@@ -300,9 +324,9 @@ mod tests {
         let charge = MemoryCharge::new(category, 19);
         let clone = charge.clone();
         drop(charge);
-        assert_eq!(state().lock().unwrap().totals[category], 19);
+        assert_eq!(snapshot().totals[category], 19);
         drop(clone);
-        assert_eq!(state().lock().unwrap().totals[category], 0);
+        assert_eq!(snapshot().totals[category], 0);
     }
 
     #[test]
@@ -312,13 +336,13 @@ mod tests {
         allocation.replace(19);
         assert_eq!(allocation.amount(), 19);
 
-        let tally_state = state().lock().unwrap();
+        let tally_state = snapshot();
         assert_eq!(tally_state.totals[category], 19);
         assert_eq!(tally_state.peaks[category], 26);
         drop(tally_state);
 
         drop(allocation);
-        assert_eq!(state().lock().unwrap().totals[category], 0);
+        assert_eq!(snapshot().totals[category], 0);
     }
 
     #[test]
