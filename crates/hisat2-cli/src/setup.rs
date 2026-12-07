@@ -57333,11 +57333,13 @@ fn popcnt_instruction_available() -> bool {
 
 /// Whether a view of an index counts with the popcount path.
 ///
-/// On x86 that path is the C++ POPCNT branch, including what it does to the last partial word
-/// of an index in the other byte order. C++ has no such branch on AArch64, so there the path is
-/// taken only for a host-order index, where it agrees with the generic one.
+/// The popcount path is the C++ POPCNT branch, including what it does to the last partial word
+/// of an index in the other byte order. That shift counts the wrong packed bases, so the pristine
+/// x86-64 C++ aligner crashes on a big-endian index and a port that keeps the branch never
+/// finishes. The path is therefore taken only for a host-order index, where it agrees with the
+/// generic one. The direct C++ oracle test pins the switched-endian branch for the record.
 fn popcnt_count_path_selected(switch_endian: bool) -> bool {
-    popcnt_instruction_available() && !(cfg!(target_arch = "aarch64") && switch_endian)
+    popcnt_instruction_available() && !switch_endian
 }
 
 #[inline(always)]
@@ -62559,11 +62561,10 @@ mod tests {
 
     #[test]
     fn gfm_switched_endian_counts_use_the_generic_path_without_a_cpp_popcnt_branch() {
-        // On x86 the popcount path is the C++ POPCNT branch, whose partial-word shift for a
-        // switched-endian index is pinned by the direct C++ oracle test above.
-        if cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
-            return;
-        }
+        // The popcount path for a switched-endian index is the C++ POPCNT branch, whose
+        // partial-word shift is pinned by the direct C++ oracle test above. No architecture
+        // takes that path for a switched-endian index; the counts here must equal the generic
+        // path on x86 as well as on AArch64.
         let mut index = count_path_comparison_index();
         index.ftab.as_mut().unwrap().big_endian = cfg!(target_endian = "little");
         let view = GfmView::new(&index.metadata, index.ftab.as_ref().unwrap()).unwrap();
