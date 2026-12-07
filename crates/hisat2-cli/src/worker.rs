@@ -832,6 +832,12 @@ fn next_streaming_physical_pair(
     Ok(pair)
 }
 
+// Read pairs buffered per worker by the input prefetch thread. The queue must
+// outlast one producer sleep even on platforms with coarse sleep granularity.
+const INPUT_PREFETCH_PAIRS_PER_WORKER: usize = 256;
+const INPUT_PREFETCH_FULL_YIELDS: u32 = 16;
+const INPUT_PREFETCH_FULL_SLEEP: std::time::Duration = std::time::Duration::from_micros(200);
+
 fn run_streaming_input_prefetch(
     source: &Mutex<StreamingReadSource>,
     sender: mpsc::SyncSender<Result<NormalizedPair, InputError>>,
@@ -845,6 +851,7 @@ fn run_streaming_input_prefetch(
         };
         let terminal = message.is_err();
         let mut pending = message;
+        let mut full_polls = 0u32;
         loop {
             if cancelled.load(Ordering::Acquire) {
                 return;
@@ -853,7 +860,15 @@ fn run_streaming_input_prefetch(
                 Ok(()) => break,
                 Err(mpsc::TrySendError::Full(message)) => {
                     pending = message;
-                    thread::yield_now();
+                    // A full queue already holds milliseconds of work for the
+                    // consumers, so sleep instead of burning a core on yields.
+                    // The bounded sleep keeps the cancellation poll prompt.
+                    if full_polls < INPUT_PREFETCH_FULL_YIELDS {
+                        full_polls += 1;
+                        thread::yield_now();
+                    } else {
+                        thread::sleep(INPUT_PREFETCH_FULL_SLEEP);
+                    }
                 }
                 Err(mpsc::TrySendError::Disconnected(_)) => return,
             }
@@ -960,7 +975,7 @@ where
         && !retain_search_artifact_history;
     let (mut input_prefetch_sender, input_prefetch_receiver) = if use_input_prefetch {
         let capacity = worker_count
-            .checked_mul(4)
+            .checked_mul(INPUT_PREFETCH_PAIRS_PER_WORKER)
             .expect("streaming input prefetch capacity overflow")
             .max(1);
         let (sender, receiver) = mpsc::sync_channel(capacity);
