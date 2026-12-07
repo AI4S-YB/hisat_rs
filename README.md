@@ -25,7 +25,7 @@ The builder implements linear and selected annotated graph and repeat index fami
 
 ## Download a native preview
 
-The published `v0.1.0-preview.1` archives cover Linux x86-64 and ARM64, macOS Intel and Apple Silicon, and Windows x64. Each archive contains the Rust aligner and index builder. Both programs run directly, and the alignment core can read gzip FASTQ without the Perl wrapper. All five packages passed native smoke tests for index construction and paired gzip SAM output to a file and stdout. [Preview downloads](https://github.com/AI4S-YB/hisat_rs/releases/tag/v0.1.0-preview.1) · [Five-platform verification](https://github.com/AI4S-YB/hisat_rs/actions/runs/47629600531)
+The published `v0.1.0-preview.2` archives cover Linux x86-64 and ARM64, macOS Intel and Apple Silicon, and Windows x64. Each archive contains the Rust aligner and index builder. Both programs run directly, and the alignment core can read gzip FASTQ without the Perl wrapper. The archives use profile-guided optimization. All five packages passed native smoke tests for index construction and paired gzip SAM output to a file and stdout. [Preview downloads](https://github.com/AI4S-YB/hisat_rs/releases/tag/v0.1.0-preview.2) · [Five-platform verification](https://github.com/AI4S-YB/hisat_rs/actions/runs/47803941421)
 
 Run the binaries from the extracted archive on Linux or macOS.
 

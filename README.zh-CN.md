@@ -25,7 +25,7 @@ flowchart LR
 
 ## 预编译预览
 
-已发布的 `v0.1.0-preview.1` 覆盖 Linux x86-64／ARM64、macOS Intel／Apple Silicon 和 Windows x64。各平台压缩包包含可直接运行的 Rust 比对和建库程序，比对程序可直接读取 gzip FASTQ。五个平台均完成原生烟测，验证了自建索引和双端 gzip 比对的 SAM 文件及 stdout。 [预览版下载](https://github.com/AI4S-YB/hisat_rs/releases/tag/v0.1.0-preview.1) · [五平台验证](https://github.com/AI4S-YB/hisat_rs/actions/runs/47629600531)
+已发布的 `v0.1.0-preview.2` 覆盖 Linux x86-64／ARM64、macOS Intel／Apple Silicon 和 Windows x64。各平台压缩包包含可直接运行的 Rust 比对和建库程序，比对程序可直接读取 gzip FASTQ。这批程序采用 PGO 优化。五个平台均完成原生烟测，验证了自建索引和双端 gzip 比对的 SAM 文件及 stdout。 [预览版下载](https://github.com/AI4S-YB/hisat_rs/releases/tag/v0.1.0-preview.2) · [五平台验证](https://github.com/AI4S-YB/hisat_rs/actions/runs/47803941421)
 
 Linux 或 macOS 解压后，以下命令从包目录中运行。
 
