@@ -1208,17 +1208,18 @@ impl ReadParser {
             if line.starts_with(b"+") {
                 break;
             }
-            if !sequence_line.is_empty() {
+            if sequence_line.is_empty() {
+                // The usual record has one sequence line; keep it without a copy.
+                sequence_line = line;
+            } else {
                 sequence_line.push(b'\n');
+                sequence_line.extend_from_slice(&line);
             }
-            sequence_line.extend_from_slice(&line);
         }
         let (mut sequence, fuzzy_sequences) = if self.pattern_source.fuzzy {
             parse_fuzzy_sequence(&self.path, name.as_bytes(), &sequence_line)?
         } else {
-            let mut sequence = String::new();
-            normalize_sequence_bytes_into(&sequence_line, &mut sequence, true);
-            (sequence, Vec::new())
+            (normalized_sequence(&sequence_line, true), Vec::new())
         };
         trim_sequence(
             &mut sequence,
@@ -1567,7 +1568,7 @@ impl ReadParser {
             trim_quality_start(&mut converted, self.pattern_source.trim5);
             converted
         } else {
-            let mut converted = Vec::new();
+            let mut converted = Vec::with_capacity(line.len());
             for (index, &byte) in line.iter().enumerate() {
                 if byte == b' ' {
                     return Err(wrong_quality_format(&self.path, name));
@@ -1878,19 +1879,14 @@ impl ReadParser {
     }
 
     fn read_byte_line(&mut self) -> Result<Option<Vec<u8>>, InputError> {
-        if self.peek()?.is_none() {
-            return Ok(None);
-        }
         let mut line = Vec::new();
-        loop {
-            let Some(byte) = self.get()? else {
-                return Ok(Some(line));
-            };
-            if byte == b'\r' || byte == b'\n' {
-                self.skip_newlines()?;
-                return Ok(Some(line));
-            }
-            line.push(byte);
+        match self.reader.read_line(&mut line) {
+            Ok(true) => Ok(Some(line)),
+            Ok(false) => Ok(None),
+            Err(source) => Err(InputError::Io {
+                path: self.path.clone(),
+                source,
+            }),
         }
     }
 
@@ -1967,14 +1963,36 @@ fn open_maybe_gzip(path: &Path) -> Result<Box<dyn Read + Send>, InputError> {
     }
 }
 
-fn normalize_sequence_bytes_into(input: &[u8], output: &mut String, dots_to_n: bool) {
-    for &byte in input {
-        match byte {
-            b'.' if dots_to_n => output.push('N'),
-            value if value.is_ascii_alphabetic() => output.push(cpp_dna_base(value)),
-            _ => {}
+/// The base each ASCII letter is read as; zero marks a byte that is dropped.
+const SEQUENCE_LINE_BASE: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut byte = 0usize;
+    while byte < 256 {
+        if (byte as u8).is_ascii_alphabetic() {
+            table[byte] = cpp_dna_base(byte as u8) as u8;
         }
+        byte += 1;
     }
+    table
+};
+
+/// The bases of a sequence line: letters become A, C, G, T or N, a dot
+/// becomes N when `dots_to_n` is set, and every other byte is dropped.
+fn normalized_sequence(input: &[u8], dots_to_n: bool) -> String {
+    let dot = if dots_to_n { b'N' } else { 0 };
+    let mut bases = vec![0u8; input.len()];
+    let mut kept = 0usize;
+    for &byte in input {
+        let base = if byte == b'.' {
+            dot
+        } else {
+            SEQUENCE_LINE_BASE[usize::from(byte)]
+        };
+        bases[kept] = base;
+        kept += usize::from(base != 0);
+    }
+    bases.truncate(kept);
+    String::from_utf8(bases).expect("normalized bases are ASCII")
 }
 
 fn normalize_fasta_sequence_bytes_into(input: &[u8], output: &mut String) {
@@ -1985,7 +2003,7 @@ fn normalize_fasta_sequence_bytes_into(input: &[u8], output: &mut String) {
     }
 }
 
-fn cpp_dna_base(byte: u8) -> char {
+const fn cpp_dna_base(byte: u8) -> char {
     match byte {
         b'C' | b'c' => 'C',
         b'G' | b'g' => 'G',
@@ -2308,6 +2326,24 @@ mod tests {
 
         assert_eq!(view.qualities, b"!0Iz~");
         assert_eq!(view.reverse_qualities, b"~zI0!");
+    }
+
+    #[test]
+    fn normalized_sequence_matches_the_per_byte_definition() {
+        let every_byte: Vec<u8> = (0..=u8::MAX).collect();
+        for dots_to_n in [false, true] {
+            let mut expected = String::new();
+            for &byte in &every_byte {
+                match byte {
+                    b'.' if dots_to_n => expected.push('N'),
+                    value if value.is_ascii_alphabetic() => expected.push(cpp_dna_base(value)),
+                    _ => {}
+                }
+            }
+            assert_eq!(normalized_sequence(&every_byte, dots_to_n), expected);
+        }
+        assert_eq!(normalized_sequence(b"", true), "");
+        assert_eq!(normalized_sequence(b"ac-g t.N\nxR", true), "ACGTNNAA");
     }
 
     #[test]
@@ -3575,14 +3611,17 @@ mod tests {
     }
 
     fn temp_dir() -> PathBuf {
+        // The clock alone repeats between parallel tests where it ticks in microseconds.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let path = std::env::temp_dir().join(format!(
-            "hisat2_rs_input_test_{}_{}",
+            "hisat2_rs_input_test_{}_{}_{}",
             std::process::id(),
-            suffix
+            suffix,
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         fs::create_dir(&path).unwrap();
         path

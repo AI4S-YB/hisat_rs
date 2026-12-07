@@ -32,6 +32,45 @@ impl<R: Read> PatternFileBuf<R> {
         Ok(byte)
     }
 
+    /// Appends the bytes before the next CR or LF to `line`, then consumes that
+    /// byte and every CR or LF directly after it. Returns `false` when the
+    /// input was already exhausted.
+    ///
+    /// This is `get()` in a loop up to a newline followed by `peek()`/`get()`
+    /// over the newline run, done a buffer at a time.
+    pub fn read_line(&mut self, line: &mut Vec<u8>) -> io::Result<bool> {
+        if self.reader.fill_buf()?.is_empty() {
+            return Ok(false);
+        }
+        loop {
+            let available = self.reader.fill_buf()?;
+            if available.is_empty() {
+                return Ok(true);
+            }
+            let end = available.iter().position(|&byte| is_newline(byte));
+            let taken = end.map_or(available.len(), |end| end + 1);
+            line.extend_from_slice(&available[..end.unwrap_or(taken)]);
+            self.consumed.extend_from_slice(&available[..taken]);
+            self.reader.consume(taken);
+            if end.is_some() {
+                break;
+            }
+        }
+        loop {
+            let available = self.reader.fill_buf()?;
+            let run = available
+                .iter()
+                .take_while(|&&byte| is_newline(byte))
+                .count();
+            let buffer_exhausted = run == available.len();
+            self.consumed.extend_from_slice(&available[..run]);
+            self.reader.consume(run);
+            if run == 0 || !buffer_exhausted {
+                return Ok(true);
+            }
+        }
+    }
+
     /// Matches `FileBuf::resetLastN()` at the PatternSource record boundary.
     pub fn reset_consumed(&mut self) {
         self.consumed.clear();
@@ -90,8 +129,90 @@ fn is_newline(byte: u8) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::PatternFileBuf;
-    use std::io::Cursor;
+    use super::{PatternFileBuf, is_newline};
+    use std::io::{Cursor, Read};
+
+    /// Hands out the input a few bytes per call so that buffer boundaries
+    /// fall inside lines and inside newline runs.
+    struct Trickle<'a> {
+        bytes: &'a [u8],
+        step: usize,
+    }
+
+    impl Read for Trickle<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let count = self.step.min(self.bytes.len()).min(buf.len());
+            buf[..count].copy_from_slice(&self.bytes[..count]);
+            self.bytes = &self.bytes[count..];
+            Ok(count)
+        }
+    }
+
+    /// The byte-at-a-time line reader that `read_line` replaces.
+    fn read_line_by_bytes<R: Read>(input: &mut PatternFileBuf<R>) -> Option<Vec<u8>> {
+        input.peek().unwrap()?;
+        let mut line = Vec::new();
+        while let Some(byte) = input.get().unwrap() {
+            if is_newline(byte) {
+                while input.peek().unwrap().is_some_and(is_newline) {
+                    input.get().unwrap();
+                }
+                break;
+            }
+            line.push(byte);
+        }
+        Some(line)
+    }
+
+    #[test]
+    fn read_line_matches_the_byte_wise_reader() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut texts: Vec<Vec<u8>> = [
+            &b""[..],
+            b"\n",
+            b"\r\n\r\n",
+            b"no newline",
+            b"one\ntwo\r\nthree\n\n\nfour\r",
+        ]
+        .iter()
+        .map(|text| text.to_vec())
+        .collect();
+        for _ in 0..200 {
+            let length = next() % 60;
+            texts.push(
+                (0..length)
+                    .map(|_| b"ab\n\n\r"[(next() % 5) as usize])
+                    .collect(),
+            );
+        }
+        let mut lines = 0usize;
+        for text in &texts {
+            for step in [1, 2, 3, 7, 64] {
+                let mut fast = PatternFileBuf::new(Trickle { bytes: text, step });
+                let mut slow = PatternFileBuf::new(Trickle { bytes: text, step });
+                loop {
+                    fast.reset_consumed();
+                    slow.reset_consumed();
+                    let mut line = Vec::new();
+                    let found = fast.read_line(&mut line).unwrap();
+                    assert_eq!(found.then_some(line), read_line_by_bytes(&mut slow));
+                    assert_eq!(fast.consumed(), slow.consumed());
+                    assert_eq!(fast.peek().unwrap(), slow.peek().unwrap());
+                    if !found {
+                        break;
+                    }
+                    lines += 1;
+                }
+            }
+        }
+        assert!(lines > 2000);
+    }
 
     #[test]
     fn ordinary_lines_crlf_and_eof_match_cpp_cursor_semantics() {
