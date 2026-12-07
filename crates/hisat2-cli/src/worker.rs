@@ -838,54 +838,109 @@ const INPUT_PREFETCH_PAIRS_PER_WORKER: usize = 256;
 const INPUT_PREFETCH_FULL_YIELDS: u32 = 16;
 const INPUT_PREFETCH_FULL_SLEEP: std::time::Duration = std::time::Duration::from_micros(200);
 
+/// Read pairs handed to a worker at a time, so that the producer and the
+/// workers meet at the queue once per batch rather than once per read. A batch
+/// is a small fraction of `thread_rids_mindist`, which is 1,000 reads per
+/// worker, so a held batch never makes another worker wait.
+const INPUT_PREFETCH_BATCH_PAIRS: usize = 32;
+
+/// Consecutive read pairs in input order, or the error that ended the input.
+type InputPrefetchBatch = Result<Vec<NormalizedPair>, InputError>;
+
 fn run_streaming_input_prefetch(
     source: &Mutex<StreamingReadSource>,
-    sender: mpsc::SyncSender<Result<NormalizedPair, InputError>>,
+    sender: mpsc::SyncSender<InputPrefetchBatch>,
     cancelled: &AtomicBool,
 ) {
     while !cancelled.load(Ordering::Acquire) {
-        let message = match lock_unpoisoned(source).next_physical_pair() {
-            Ok(Some(pair)) => Ok(pair),
-            Ok(None) => return,
-            Err(error) => Err(error),
-        };
-        let terminal = message.is_err();
-        let mut pending = message;
-        let mut full_polls = 0u32;
-        loop {
-            if cancelled.load(Ordering::Acquire) {
-                return;
-            }
-            match sender.try_send(pending) {
-                Ok(()) => break,
-                Err(mpsc::TrySendError::Full(message)) => {
-                    pending = message;
-                    // A full queue already holds milliseconds of work for the
-                    // consumers, so sleep instead of burning a core on yields.
-                    // The bounded sleep keeps the cancellation poll prompt.
-                    if full_polls < INPUT_PREFETCH_FULL_YIELDS {
-                        full_polls += 1;
-                        thread::yield_now();
-                    } else {
-                        thread::sleep(INPUT_PREFETCH_FULL_SLEEP);
-                    }
+        let mut pairs = Vec::with_capacity(INPUT_PREFETCH_BATCH_PAIRS);
+        let mut end = None;
+        while pairs.len() < INPUT_PREFETCH_BATCH_PAIRS {
+            match lock_unpoisoned(source).next_physical_pair() {
+                Ok(Some(pair)) => pairs.push(pair),
+                Ok(None) => {
+                    end = Some(Ok(()));
+                    break;
                 }
-                Err(mpsc::TrySendError::Disconnected(_)) => return,
+                Err(error) => {
+                    end = Some(Err(error));
+                    break;
+                }
             }
         }
-        if terminal {
+        // Pairs read before the end or an error reach the workers first.
+        if !pairs.is_empty() && !send_input_prefetch_batch(&sender, Ok(pairs), cancelled) {
             return;
+        }
+        match end {
+            Some(Ok(())) => return,
+            Some(Err(error)) => {
+                send_input_prefetch_batch(&sender, Err(error), cancelled);
+                return;
+            }
+            None => {}
         }
     }
 }
 
-fn next_prefetched_streaming_pair(
-    receiver: &Mutex<mpsc::Receiver<Result<NormalizedPair, InputError>>>,
-) -> Result<Option<NormalizedPair>, InputError> {
-    match lock_unpoisoned(receiver).recv() {
-        Ok(Ok(pair)) => Ok(Some(pair)),
-        Ok(Err(error)) => Err(error),
-        Err(_) => Ok(None),
+/// Queues one batch, waiting while the queue is full. Returns `false` when
+/// the workers are gone or the run was cancelled.
+fn send_input_prefetch_batch(
+    sender: &mpsc::SyncSender<InputPrefetchBatch>,
+    batch: InputPrefetchBatch,
+    cancelled: &AtomicBool,
+) -> bool {
+    let mut pending = batch;
+    let mut full_polls = 0u32;
+    loop {
+        if cancelled.load(Ordering::Acquire) {
+            return false;
+        }
+        match sender.try_send(pending) {
+            Ok(()) => return true,
+            Err(mpsc::TrySendError::Full(batch)) => {
+                pending = batch;
+                // A full queue already holds milliseconds of work for the
+                // consumers, so sleep instead of burning a core on yields.
+                // The bounded sleep keeps the cancellation poll prompt.
+                if full_polls < INPUT_PREFETCH_FULL_YIELDS {
+                    full_polls += 1;
+                    thread::yield_now();
+                } else {
+                    thread::sleep(INPUT_PREFETCH_FULL_SLEEP);
+                }
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => return false,
+        }
+    }
+}
+
+/// One worker's end of the prefetch queue: the batch it holds and the queue
+/// the next batch comes from.
+struct PrefetchedPairs<'a> {
+    receiver: &'a Mutex<mpsc::Receiver<InputPrefetchBatch>>,
+    batch: std::vec::IntoIter<NormalizedPair>,
+}
+
+impl<'a> PrefetchedPairs<'a> {
+    fn new(receiver: &'a Mutex<mpsc::Receiver<InputPrefetchBatch>>) -> Self {
+        Self {
+            receiver,
+            batch: Vec::new().into_iter(),
+        }
+    }
+
+    fn next_pair(&mut self) -> Result<Option<NormalizedPair>, InputError> {
+        loop {
+            if let Some(pair) = self.batch.next() {
+                return Ok(Some(pair));
+            }
+            match lock_unpoisoned(self.receiver).recv() {
+                Ok(Ok(batch)) => self.batch = batch.into_iter(),
+                Ok(Err(error)) => return Err(error),
+                Err(_) => return Ok(None),
+            }
+        }
     }
 }
 
@@ -975,7 +1030,7 @@ where
         && !retain_search_artifact_history;
     let (mut input_prefetch_sender, input_prefetch_receiver) = if use_input_prefetch {
         let capacity = worker_count
-            .checked_mul(INPUT_PREFETCH_PAIRS_PER_WORKER)
+            .checked_mul(INPUT_PREFETCH_PAIRS_PER_WORKER / INPUT_PREFETCH_BATCH_PAIRS)
             .expect("streaming input prefetch capacity overflow")
             .max(1);
         let (sender, receiver) = mpsc::sync_channel(capacity);
@@ -1032,6 +1087,7 @@ where
                 scope.spawn(move || {
                     let cancel_prefetch_on_exit =
                         CancelInputPrefetchOnDrop(input_prefetch_cancelled);
+                    let mut prefetched = input_prefetch_receiver.map(PrefetchedPairs::new);
                     let result = match thread_read_progress {
                         Some(thread_read_progress) => {
                             let mut progress_slot = thread_read_progress.worker_slot(thread_id);
@@ -1053,8 +1109,8 @@ where
                                 shared_metrics_output.as_ref(),
                                 trace,
                                 &event_tx,
-                                || match input_prefetch_receiver {
-                                    Some(receiver) => next_prefetched_streaming_pair(receiver),
+                                || match prefetched.as_mut() {
+                                    Some(prefetched) => prefetched.next_pair(),
                                     None => next_streaming_physical_pair(source, trace),
                                 },
                                 move |occurrence_key| progress_slot.update_and_wait(occurrence_key),
@@ -1078,8 +1134,8 @@ where
                             shared_metrics_output.as_ref(),
                             trace,
                             &event_tx,
-                            || match input_prefetch_receiver {
-                                Some(receiver) => next_prefetched_streaming_pair(receiver),
+                            || match prefetched.as_mut() {
+                                Some(prefetched) => prefetched.next_pair(),
                                 None => next_streaming_physical_pair(source, trace),
                             },
                             |_| {},
@@ -2573,11 +2629,17 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
+    fn numbered_fastq(read_count: usize) -> String {
+        (0..read_count)
+            .map(|read| format!("@read-{read}\nACGT\n+\nIIII\n"))
+            .collect()
+    }
+
     #[test]
     fn bounded_input_prefetch_preserves_physical_read_order_and_completion() {
-        let path = write_temp_fastq(
-            "@read-0\nACGT\n+\nIIII\n@read-1\nTGCA\n+\nIIII\n@read-2\nAAAA\n+\nIIII\n",
-        );
+        // Two full batches and a partial one.
+        let read_count = 2 * INPUT_PREFETCH_BATCH_PAIRS + 6;
+        let path = write_temp_fastq(&numbered_fastq(read_count));
         let options = crate::cli::parse_align_args(vec![
             "hisat2-rs".to_string(),
             "-p".to_string(),
@@ -2601,23 +2663,23 @@ mod tests {
             let producer =
                 scope.spawn(|| run_streaming_input_prefetch(&source, sender, &cancelled));
             let receiver = Mutex::new(receiver);
+            let mut prefetched = PrefetchedPairs::new(&receiver);
             let mut observed = Vec::new();
-            while let Some(pair) = next_prefetched_streaming_pair(&receiver).unwrap() {
+            while let Some(pair) = prefetched.next_pair().unwrap() {
                 observed.push(pair.rdid);
             }
             producer.join().unwrap();
             observed
         });
 
-        assert_eq!(observed, [0, 1, 2]);
+        assert_eq!(observed, (0..read_count).collect::<Vec<_>>());
         fs::remove_file(path).unwrap();
     }
 
     #[test]
     fn bounded_input_prefetch_cancellation_releases_a_full_queue() {
-        let path = write_temp_fastq(
-            "@read-0\nACGT\n+\nIIII\n@read-1\nTGCA\n+\nIIII\n@read-2\nAAAA\n+\nIIII\n",
-        );
+        // More batches than the queue holds, so the producer is left waiting.
+        let path = write_temp_fastq(&numbered_fastq(4 * INPUT_PREFETCH_BATCH_PAIRS));
         let options = crate::cli::parse_align_args(vec![
             "hisat2-rs".to_string(),
             "-p".to_string(),
@@ -2646,7 +2708,7 @@ mod tests {
                 done_tx.send(()).unwrap();
             });
             let first = receiver.recv().unwrap().unwrap();
-            assert_eq!(first.rdid, 0);
+            assert_eq!(first[0].rdid, 0);
             let panic = std::panic::catch_unwind(|| {
                 let _cancel_prefetch_on_exit = CancelInputPrefetchOnDrop(&cancelled);
                 panic!("worker failed while input was prefetched");
