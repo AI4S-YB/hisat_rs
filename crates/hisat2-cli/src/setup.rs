@@ -56011,6 +56011,7 @@ impl<'a, I: GfmIndexWord> GfmView<'a, I> {
         } else {
             metadata.gbwt_len
         };
+        let switch_endian = ftab.big_endian != cfg!(target_endian = "big");
         Some(Self {
             metadata,
             ftab,
@@ -56021,8 +56022,8 @@ impl<'a, I: GfmIndexWord> GfmView<'a, I> {
             gbwt_len,
             word_size,
             max_value,
-            switch_endian: ftab.big_endian != cfg!(target_endian = "big"),
-            use_popcnt_instruction: popcnt_instruction_available(),
+            switch_endian,
+            use_popcnt_instruction: popcnt_count_path_selected(switch_endian),
         })
     }
 
@@ -57328,6 +57329,15 @@ fn popcnt_instruction_available() -> bool {
     {
         false
     }
+}
+
+/// Whether a view of an index counts with the popcount path.
+///
+/// On x86 that path is the C++ POPCNT branch, including what it does to the last partial word
+/// of an index in the other byte order. C++ has no such branch on AArch64, so there the path is
+/// taken only for a host-order index, where it agrees with the generic one.
+fn popcnt_count_path_selected(switch_endian: bool) -> bool {
+    popcnt_instruction_available() && !(cfg!(target_arch = "aarch64") && switch_endian)
 }
 
 #[inline(always)]
@@ -62528,11 +62538,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn gfm_popcnt_and_generic_count_paths_match() {
-        if !popcnt_instruction_available() {
-            return;
-        }
+    /// One side of varied packed bases with three `$` rows, for comparing count paths.
+    fn count_path_comparison_index() -> IndexInfo {
         let mut index = synthetic_linear_global_gfm_index(0, 1, b"A");
         let ftab = index.ftab.as_mut().unwrap();
         for (offset, byte) in ftab.gbwt.iter_mut().enumerate() {
@@ -62547,7 +62554,70 @@ mod tests {
             let shift = (char_off % 4) * 2;
             ftab.gbwt[byte as usize] &= !(0x3 << shift);
         }
+        index
+    }
+
+    #[test]
+    fn gfm_switched_endian_counts_use_the_generic_path_without_a_cpp_popcnt_branch() {
+        // On x86 the popcount path is the C++ POPCNT branch, whose partial-word shift for a
+        // switched-endian index is pinned by the direct C++ oracle test above.
+        if cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
+            return;
+        }
+        let mut index = count_path_comparison_index();
+        index.ftab.as_mut().unwrap().big_endian = cfg!(target_endian = "little");
+        let view = GfmView::new(&index.metadata, index.ftab.as_ref().unwrap()).unwrap();
+        assert!(view.switch_endian);
+        let mut generic = GfmView::new(&index.metadata, index.ftab.as_ref().unwrap()).unwrap();
+        generic.use_popcnt_instruction = false;
+
+        for by in 0..=15 {
+            for bp in 0..=3 {
+                let locus = GfmLocus {
+                    side_byte_off: 0,
+                    side_num: 0,
+                    char_off: u32::try_from(by * 4 + bp).unwrap(),
+                    by: i32::try_from(by).unwrap(),
+                    bp: i32::try_from(bp).unwrap(),
+                };
+                for base in 0..4 {
+                    assert_eq!(
+                        view.count_bwt_up_to(&locus, base),
+                        generic.count_bwt_up_to(&locus, base),
+                        "by={by} bp={bp} base={base}"
+                    );
+                }
+            }
+        }
+        for f_bits in [false, true] {
+            for by in 0..=11 {
+                for bp in 0..=7 {
+                    let locus = GfmLocus {
+                        side_byte_off: 0,
+                        side_num: 0,
+                        char_off: u32::try_from(by * 8 + bp).unwrap(),
+                        by: i32::try_from(by).unwrap(),
+                        bp: i32::try_from(bp).unwrap(),
+                    };
+                    assert_eq!(
+                        view.count_bits_up_to(&locus, f_bits),
+                        generic.count_bits_up_to(&locus, f_bits),
+                        "f_bits={f_bits} by={by} bp={bp}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gfm_popcnt_and_generic_count_paths_match() {
+        if !popcnt_instruction_available() {
+            return;
+        }
+        let index = count_path_comparison_index();
         let mut view = GfmView::new(&index.metadata, index.ftab.as_ref().unwrap()).unwrap();
+        // A host-order index keeps the popcount path on every CPU that has the instruction.
+        assert!(!view.switch_endian && view.use_popcnt_instruction);
 
         for by in 0..=15 {
             for bp in 0..=3 {
