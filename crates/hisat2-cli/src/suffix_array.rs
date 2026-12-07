@@ -4250,12 +4250,12 @@ impl SampleKeyIndex {
     #[inline]
     fn bucket(&self, key: u64) -> Option<usize> {
         let cell = (key >> (64 - SAMPLE_KEY_CELL_BITS)) as usize;
-        let cell_end = self.cell_starts[cell + 1];
-        let mut bucket = self.cell_starts[cell];
-        while bucket < cell_end && self.keys[bucket] < key {
-            bucket += 1;
-        }
-        (bucket == cell_end || self.keys[bucket] != key).then_some(bucket)
+        let cell_start = self.cell_starts[cell];
+        // A skewed text can put most samples in one cell, so search the cell
+        // rather than walk it.
+        let cell_keys = &self.keys[cell_start..self.cell_starts[cell + 1]];
+        let below = cell_keys.partition_point(|&sample_key| sample_key < key);
+        (cell_keys.get(below) != Some(&key)).then_some(cell_start + below)
     }
 }
 
@@ -4613,6 +4613,15 @@ mod tests {
             let below = sample_keys.partition_point(|&sample| sample < key);
             let tied = sample_keys.binary_search(&key).is_ok();
             assert_eq!(index.bucket(key), (!tied).then_some(below));
+        }
+        // A skewed text puts every sample key in one cell, some of them repeated.
+        let dense: Vec<u64> = (0..300u64).map(|rank| (rank / 3) * 5).collect();
+        let optional_dense: Vec<Option<u64>> = dense.iter().copied().map(Some).collect();
+        let dense_index = SampleKeyIndex::new(&optional_dense).unwrap().unwrap();
+        for key in 0..510u64 {
+            let below = dense.partition_point(|&sample| sample < key);
+            let tied = dense.binary_search(&key).is_ok();
+            assert_eq!(dense_index.bucket(key), (!tied).then_some(below));
         }
         let mut unsorted = optional.clone();
         unsorted.swap(0, 299);
