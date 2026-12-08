@@ -4,6 +4,8 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::thread;
 
 use flate2::read::MultiGzDecoder;
 
@@ -303,6 +305,47 @@ enum PreparedConcreteSourceKind {
 enum PreparedReadSource {
     Files(PreparedFileReadSource),
     Vector(PreparedVectorReadSource),
+    /// A file source parsed on its own thread, ahead of its consumer.
+    ReadAhead(ReadAheadSource),
+}
+
+/// Reads one read-ahead thread parses before it hands them over.
+const READ_AHEAD_BATCH_READS: usize = 64;
+/// Batches a read-ahead thread may queue before it waits for its consumer.
+const READ_AHEAD_QUEUED_BATCHES: usize = 16;
+
+/// Consecutive reads of one file source, and how the source ended if it did.
+struct ReadAheadBatch {
+    reads: Vec<NormalizedRead>,
+    end: Option<ReadAheadEnd>,
+}
+
+enum ReadAheadEnd {
+    /// No reads are left; `path` is the file the source stopped in.
+    Exhausted {
+        path: PathBuf,
+    },
+    Failed(InputError),
+}
+
+/// A file source whose reads are parsed by a dedicated thread.
+///
+/// The consumer sees the results of the same `next_read` calls, in the same
+/// order, as if it had made them itself. The thread starts at the first
+/// request, which tells it the mate number and the first read number.
+enum ReadAheadSource {
+    Pending(PreparedFileReadSource),
+    Running(ReadAheadStream),
+}
+
+struct ReadAheadStream {
+    receiver: mpsc::Receiver<ReadAheadBatch>,
+    parser: Option<thread::JoinHandle<()>>,
+    reads: std::vec::IntoIter<NormalizedRead>,
+    end: Option<ReadAheadEnd>,
+    finished: bool,
+    /// What `PreparedFileReadSource::current_path` would return right now.
+    path: PathBuf,
 }
 
 struct PreparedFileReadSource {
@@ -462,6 +505,20 @@ impl PreparedInput {
         })
     }
 
+    /// Parses the two files of each paired source on their own threads.
+    ///
+    /// Pairs, errors and their order are the same as without it; only the
+    /// parsing of mate 1 and mate 2 overlaps. A warning about an unreadable
+    /// later file can reach stderr earlier than it would otherwise.
+    pub fn read_mate_files_ahead(&mut self) {
+        for source in &mut self.sources {
+            if let PreparedConcreteSourceKind::Paired { left, right } = &mut source.kind {
+                left.read_ahead();
+                right.read_ahead();
+            }
+        }
+    }
+
     pub fn next_pair(&mut self) -> Result<Option<NormalizedPair>, InputError> {
         if self.stop_after_lookahead {
             return Ok(None);
@@ -523,6 +580,7 @@ impl PreparedReadSource {
         match self {
             Self::Files(source) => source.next_read(mate, rdid),
             Self::Vector(source) => Ok(source.next_read(mate)),
+            Self::ReadAhead(source) => source.next_read(mate, rdid),
         }
     }
 
@@ -530,6 +588,126 @@ impl PreparedReadSource {
         match self {
             Self::Files(source) => source.current_path(),
             Self::Vector(_) => PathBuf::from("<command-line>"),
+            Self::ReadAhead(ReadAheadSource::Pending(source)) => source.current_path(),
+            Self::ReadAhead(ReadAheadSource::Running(stream)) => stream.path.clone(),
+        }
+    }
+
+    /// Moves a file source onto its own parsing thread; other sources stay as they are.
+    fn read_ahead(&mut self) {
+        let source = std::mem::replace(self, Self::Vector(PreparedVectorReadSource::empty()));
+        *self = match source {
+            Self::Files(source) => Self::ReadAhead(ReadAheadSource::Pending(source)),
+            other => other,
+        };
+    }
+}
+
+impl ReadAheadSource {
+    fn next_read(&mut self, mate: u8, rdid: usize) -> Result<Option<NormalizedRead>, InputError> {
+        if let Self::Pending(source) = self {
+            let path = source.current_path();
+            let source = std::mem::replace(
+                source,
+                PreparedFileReadSource {
+                    paths: Vec::new(),
+                    next_path: 0,
+                    parser: None,
+                    pattern_source: source.pattern_source,
+                },
+            );
+            let (sender, receiver) = mpsc::sync_channel(READ_AHEAD_QUEUED_BATCHES);
+            let parser = thread::Builder::new()
+                .name(format!("hisat2-mate{mate}-input"))
+                .spawn(move || run_read_ahead(source, mate, rdid, sender))
+                .expect("failed to spawn a read-ahead input thread");
+            *self = Self::Running(ReadAheadStream {
+                receiver,
+                parser: Some(parser),
+                reads: Vec::new().into_iter(),
+                end: None,
+                finished: false,
+                path,
+            });
+        }
+        let Self::Running(stream) = self else {
+            unreachable!("a pending read-ahead source was started above")
+        };
+        stream.next_read()
+    }
+}
+
+impl ReadAheadStream {
+    fn next_read(&mut self) -> Result<Option<NormalizedRead>, InputError> {
+        loop {
+            if let Some(read) = self.reads.next() {
+                if read.source != self.path {
+                    self.path.clone_from(&read.source);
+                }
+                return Ok(Some(read));
+            }
+            match self.end.take() {
+                Some(ReadAheadEnd::Exhausted { path }) => {
+                    self.path = path;
+                    self.finished = true;
+                }
+                Some(ReadAheadEnd::Failed(error)) => {
+                    self.finished = true;
+                    return Err(error);
+                }
+                None => {}
+            }
+            if self.finished {
+                return Ok(None);
+            }
+            match self.receiver.recv() {
+                Ok(batch) => {
+                    self.reads = batch.reads.into_iter();
+                    self.end = batch.end;
+                }
+                Err(_) => {
+                    // The thread ends without a final batch only by panicking.
+                    self.finished = true;
+                    if let Some(Err(panic)) = self.parser.take().map(thread::JoinHandle::join) {
+                        std::panic::resume_unwind(panic);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Parses `source` to its end, or until the consumer goes away.
+fn run_read_ahead(
+    mut source: PreparedFileReadSource,
+    mate: u8,
+    mut rdid: usize,
+    sender: mpsc::SyncSender<ReadAheadBatch>,
+) {
+    loop {
+        let mut reads = Vec::with_capacity(READ_AHEAD_BATCH_READS);
+        let mut end = None;
+        while reads.len() < READ_AHEAD_BATCH_READS {
+            match source.next_read(mate, rdid) {
+                Ok(Some(read)) => {
+                    reads.push(read);
+                    rdid += 1;
+                }
+                Ok(None) => {
+                    end = Some(ReadAheadEnd::Exhausted {
+                        path: source.current_path(),
+                    });
+                    break;
+                }
+                Err(error) => {
+                    end = Some(ReadAheadEnd::Failed(error));
+                    break;
+                }
+            }
+        }
+        let last = end.is_some();
+        if sender.send(ReadAheadBatch { reads, end }).is_err() || last {
+            return;
         }
     }
 }
@@ -581,6 +759,13 @@ impl PreparedFileReadSource {
 }
 
 impl PreparedVectorReadSource {
+    fn empty() -> Self {
+        Self {
+            reads: Vec::new(),
+            cursor: 0,
+        }
+    }
+
     fn new(values: Vec<String>, pattern_source: PatternSourceCliOptions) -> Self {
         let reads = values
             .iter()
@@ -1208,17 +1393,18 @@ impl ReadParser {
             if line.starts_with(b"+") {
                 break;
             }
-            if !sequence_line.is_empty() {
+            if sequence_line.is_empty() {
+                // The usual record has one sequence line; keep it without a copy.
+                sequence_line = line;
+            } else {
                 sequence_line.push(b'\n');
+                sequence_line.extend_from_slice(&line);
             }
-            sequence_line.extend_from_slice(&line);
         }
         let (mut sequence, fuzzy_sequences) = if self.pattern_source.fuzzy {
             parse_fuzzy_sequence(&self.path, name.as_bytes(), &sequence_line)?
         } else {
-            let mut sequence = String::new();
-            normalize_sequence_bytes_into(&sequence_line, &mut sequence, true);
-            (sequence, Vec::new())
+            (normalized_sequence(&sequence_line, true), Vec::new())
         };
         trim_sequence(
             &mut sequence,
@@ -1567,7 +1753,7 @@ impl ReadParser {
             trim_quality_start(&mut converted, self.pattern_source.trim5);
             converted
         } else {
-            let mut converted = Vec::new();
+            let mut converted = Vec::with_capacity(line.len());
             for (index, &byte) in line.iter().enumerate() {
                 if byte == b' ' {
                     return Err(wrong_quality_format(&self.path, name));
@@ -1878,19 +2064,14 @@ impl ReadParser {
     }
 
     fn read_byte_line(&mut self) -> Result<Option<Vec<u8>>, InputError> {
-        if self.peek()?.is_none() {
-            return Ok(None);
-        }
         let mut line = Vec::new();
-        loop {
-            let Some(byte) = self.get()? else {
-                return Ok(Some(line));
-            };
-            if byte == b'\r' || byte == b'\n' {
-                self.skip_newlines()?;
-                return Ok(Some(line));
-            }
-            line.push(byte);
+        match self.reader.read_line(&mut line) {
+            Ok(true) => Ok(Some(line)),
+            Ok(false) => Ok(None),
+            Err(source) => Err(InputError::Io {
+                path: self.path.clone(),
+                source,
+            }),
         }
     }
 
@@ -1967,14 +2148,36 @@ fn open_maybe_gzip(path: &Path) -> Result<Box<dyn Read + Send>, InputError> {
     }
 }
 
-fn normalize_sequence_bytes_into(input: &[u8], output: &mut String, dots_to_n: bool) {
-    for &byte in input {
-        match byte {
-            b'.' if dots_to_n => output.push('N'),
-            value if value.is_ascii_alphabetic() => output.push(cpp_dna_base(value)),
-            _ => {}
+/// The base each ASCII letter is read as; zero marks a byte that is dropped.
+const SEQUENCE_LINE_BASE: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut byte = 0usize;
+    while byte < 256 {
+        if (byte as u8).is_ascii_alphabetic() {
+            table[byte] = cpp_dna_base(byte as u8) as u8;
         }
+        byte += 1;
     }
+    table
+};
+
+/// The bases of a sequence line: letters become A, C, G, T or N, a dot
+/// becomes N when `dots_to_n` is set, and every other byte is dropped.
+fn normalized_sequence(input: &[u8], dots_to_n: bool) -> String {
+    let dot = if dots_to_n { b'N' } else { 0 };
+    let mut bases = vec![0u8; input.len()];
+    let mut kept = 0usize;
+    for &byte in input {
+        let base = if byte == b'.' {
+            dot
+        } else {
+            SEQUENCE_LINE_BASE[usize::from(byte)]
+        };
+        bases[kept] = base;
+        kept += usize::from(base != 0);
+    }
+    bases.truncate(kept);
+    String::from_utf8(bases).expect("normalized bases are ASCII")
 }
 
 fn normalize_fasta_sequence_bytes_into(input: &[u8], output: &mut String) {
@@ -1985,7 +2188,7 @@ fn normalize_fasta_sequence_bytes_into(input: &[u8], output: &mut String) {
     }
 }
 
-fn cpp_dna_base(byte: u8) -> char {
+const fn cpp_dna_base(byte: u8) -> char {
     match byte {
         b'C' | b'c' => 'C',
         b'G' | b'g' => 'G',
@@ -2308,6 +2511,172 @@ mod tests {
 
         assert_eq!(view.qualities, b"!0Iz~");
         assert_eq!(view.reverse_qualities, b"~zI0!");
+    }
+
+    /// Every pair and the final error of a run, with or without read-ahead threads.
+    fn paired_outcomes(arguments: &[String], read_ahead: bool) -> Vec<String> {
+        let mut command = vec!["hisat2-rs".to_string(), "-x".to_string(), "idx".to_string()];
+        command.extend_from_slice(arguments);
+        let options = parse_align_args(command).unwrap();
+        let mut prepared = PreparedInput::open(&options).unwrap();
+        if read_ahead {
+            prepared.read_mate_files_ahead();
+        }
+        let mut outcomes = Vec::new();
+        loop {
+            match prepared.next_pair() {
+                Ok(Some(pair)) => outcomes.push(format!("{pair:?}")),
+                Ok(None) => break,
+                Err(error) => {
+                    outcomes.push(format!("{error:?}"));
+                    break;
+                }
+            }
+        }
+        outcomes
+    }
+
+    #[test]
+    fn mate_read_ahead_gives_the_pairs_and_errors_of_sequential_parsing() {
+        let dir = temp_dir();
+        let records = |first: usize, count: usize| -> String {
+            (first..first + count)
+                // Every seventh record has no name and takes its read number instead.
+                .map(|read| {
+                    let name = if read % 7 == 0 {
+                        String::new()
+                    } else {
+                        format!("r{read}")
+                    };
+                    format!("@{name}\nACGTAC\n+\nIIIIII\n")
+                })
+                .collect()
+        };
+        let write = |name: &str, contents: String| -> String {
+            let path = dir.join(name);
+            fs::write(&path, contents).unwrap();
+            path.to_str().unwrap().to_string()
+        };
+        // File boundaries differ between the mates, and each side spans several batches.
+        let left_a = write("left_a.fq", records(0, 3));
+        let left_b = write("left_b.fq", records(3, 200));
+        let right_a = write("right_a.fq", records(0, 150));
+        let right_b = write("right_b.fq", records(150, 53));
+        let right_short = write("right_short.fq", records(150, 20));
+        let right_tail = write("right_tail.fq", records(170, 33));
+        let left_short = write("left_short.fq", records(3, 20));
+        let left_broken = write(
+            "left_broken.fq",
+            records(3, 90) + "not a record\n" + &records(93, 9),
+        );
+        let right_few_qualities = write(
+            "right_few.fq",
+            records(150, 30) + "@bad\nACGTAC\n+\nIII\n" + &records(181, 9),
+        );
+        let missing = dir.join("missing.fq").to_str().unwrap().to_string();
+
+        let cases: Vec<(&str, Vec<String>)> = vec![
+            (
+                "two files per mate",
+                vec![
+                    "-1".into(),
+                    format!("{left_a},{left_b}"),
+                    "-2".into(),
+                    format!("{right_a},{right_b}"),
+                ],
+            ),
+            (
+                "mate 2 ends first",
+                vec![
+                    "-1".into(),
+                    format!("{left_a},{left_b}"),
+                    "-2".into(),
+                    format!("{right_a},{right_short}"),
+                ],
+            ),
+            (
+                "mate 1 ends first",
+                vec![
+                    "-1".into(),
+                    format!("{left_a},{left_short}"),
+                    "-2".into(),
+                    format!("{right_a},{right_b}"),
+                ],
+            ),
+            (
+                "mate 1 has a malformed record",
+                vec![
+                    "-1".into(),
+                    format!("{left_a},{left_broken}"),
+                    "-2".into(),
+                    format!("{right_a},{right_b}"),
+                ],
+            ),
+            (
+                "mate 2 has too few qualities",
+                vec![
+                    "-1".into(),
+                    format!("{left_a},{left_b}"),
+                    "-2".into(),
+                    format!("{right_a},{right_few_qualities}"),
+                ],
+            ),
+            (
+                "the read limit stops before the malformed record",
+                vec![
+                    "-u".into(),
+                    "40".into(),
+                    "-1".into(),
+                    format!("{left_a},{left_broken}"),
+                    "-2".into(),
+                    format!("{right_a},{right_b}"),
+                ],
+            ),
+            (
+                "an unreadable file is skipped",
+                vec![
+                    "-1".into(),
+                    format!("{left_a},{missing},{left_b}"),
+                    "-2".into(),
+                    format!("{right_a},{right_short},{right_tail}"),
+                ],
+            ),
+        ];
+        for (label, arguments) in &cases {
+            let sequential = paired_outcomes(arguments, false);
+            assert_eq!(paired_outcomes(arguments, true), sequential, "{label}");
+            assert!(!sequential.is_empty(), "{label}");
+        }
+        // The cases cover a complete run, both mismatch directions, and two kinds of error.
+        let last = |case: usize| paired_outcomes(&cases[case].1, true).pop().unwrap();
+        assert_eq!(paired_outcomes(&cases[0].1, true).len(), 203);
+        assert!(last(1).contains("left_exhausted: false"));
+        assert!(last(2).contains("left_exhausted: true"));
+        assert!(last(3).starts_with("Format"));
+        assert!(last(4).starts_with("Format"));
+        assert_eq!(paired_outcomes(&cases[5].1, true).len(), 41);
+
+        assert_eq!(paired_outcomes(&cases[6].1, true).len(), 203);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn normalized_sequence_matches_the_per_byte_definition() {
+        let every_byte: Vec<u8> = (0..=u8::MAX).collect();
+        for dots_to_n in [false, true] {
+            let mut expected = String::new();
+            for &byte in &every_byte {
+                match byte {
+                    b'.' if dots_to_n => expected.push('N'),
+                    value if value.is_ascii_alphabetic() => expected.push(cpp_dna_base(value)),
+                    _ => {}
+                }
+            }
+            assert_eq!(normalized_sequence(&every_byte, dots_to_n), expected);
+        }
+        assert_eq!(normalized_sequence(b"", true), "");
+        assert_eq!(normalized_sequence(b"ac-g t.N\nxR", true), "ACGTNNAA");
     }
 
     #[test]
@@ -3575,14 +3944,17 @@ mod tests {
     }
 
     fn temp_dir() -> PathBuf {
+        // The clock alone repeats between parallel tests where it ticks in microseconds.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let path = std::env::temp_dir().join(format!(
-            "hisat2_rs_input_test_{}_{}",
+            "hisat2_rs_input_test_{}_{}_{}",
             std::process::id(),
-            suffix
+            suffix,
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         fs::create_dir(&path).unwrap();
         path
