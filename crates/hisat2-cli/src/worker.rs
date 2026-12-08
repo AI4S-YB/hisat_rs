@@ -838,6 +838,12 @@ const INPUT_PREFETCH_PAIRS_PER_WORKER: usize = 256;
 const INPUT_PREFETCH_FULL_YIELDS: u32 = 16;
 const INPUT_PREFETCH_FULL_SLEEP: std::time::Duration = std::time::Duration::from_micros(200);
 
+/// Workers from which the two files of a paired input are parsed on their own
+/// threads. One input thread keeps up with fewer workers than this; there the
+/// extra threads only cost time, about 3% on a 96-core server at 8, 16 and 32
+/// workers. They paid off from 48 workers on.
+const INPUT_READ_AHEAD_MIN_WORKERS: usize = 40;
+
 /// Read pairs handed to a worker at a time, so that the producer and the
 /// workers meet at the queue once per batch rather than once per read. A batch
 /// is a small fraction of `thread_rids_mindist`, which is 1,000 reads per
@@ -1011,6 +1017,16 @@ where
         trace,
         options.seed_summary,
     )?;
+    let worker_count = usize::try_from(options.threads)
+        .expect("the validated HISAT2 thread count must fit in usize");
+    let use_input_prefetch = worker_count > 1
+        && worker_trace.is_none()
+        && !retain_projection_history
+        && !retain_search_artifact_history;
+    let mut prepared_input = prepared_input;
+    if use_input_prefetch && worker_count >= INPUT_READ_AHEAD_MIN_WORKERS {
+        prepared_input.read_mate_files_ahead();
+    }
     let source = Mutex::new(StreamingReadSource::new(
         options,
         prepared_input,
@@ -1022,12 +1038,6 @@ where
     let metrics = Mutex::new(reporting_metrics(pairing, options));
     let perf_metrics = Mutex::new(PerfMetricsAuthority::default());
     let periodic_metrics_renderer = Mutex::new(PerfMetricsRenderer::default());
-    let worker_count = usize::try_from(options.threads)
-        .expect("the validated HISAT2 thread count must fit in usize");
-    let use_input_prefetch = worker_count > 1
-        && worker_trace.is_none()
-        && !retain_projection_history
-        && !retain_search_artifact_history;
     let (mut input_prefetch_sender, input_prefetch_receiver) = if use_input_prefetch {
         let capacity = worker_count
             .checked_mul(INPUT_PREFETCH_PAIRS_PER_WORKER / INPUT_PREFETCH_BATCH_PAIRS)
