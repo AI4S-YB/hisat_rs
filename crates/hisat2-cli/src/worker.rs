@@ -921,32 +921,100 @@ fn send_input_prefetch_batch(
     }
 }
 
-/// One worker's end of the prefetch queue: the batch it holds and the queue
-/// the next batch comes from.
-struct PrefetchedPairs<'a> {
-    receiver: &'a Mutex<mpsc::Receiver<InputPrefetchBatch>>,
-    batch: std::vec::IntoIter<NormalizedPair>,
+/// The prefetch queue the workers share, and how many of the pairs each
+/// worker has taken from it that worker has not started yet.
+///
+/// With one pair per message, an input error left the queue only after every
+/// pair before it had been started. Batches let a worker hold pairs it has
+/// not started when another worker takes the error, so the error is reported
+/// only once those are started too, and the SAM written before the abort
+/// stays what it was.
+struct InputPrefetchQueue {
+    receiver: Mutex<mpsc::Receiver<InputPrefetchBatch>>,
+    unstarted: Box<[UnstartedPairs]>,
 }
 
-impl<'a> PrefetchedPairs<'a> {
-    fn new(receiver: &'a Mutex<mpsc::Receiver<InputPrefetchBatch>>) -> Self {
+/// One worker's count, on a cache line of its own: it changes with every pair.
+#[repr(align(128))]
+struct UnstartedPairs(AtomicUsize);
+
+impl InputPrefetchQueue {
+    fn new(receiver: mpsc::Receiver<InputPrefetchBatch>, worker_count: usize) -> Self {
         Self {
-            receiver,
+            receiver: Mutex::new(receiver),
+            unstarted: (0..worker_count)
+                .map(|_| UnstartedPairs(AtomicUsize::new(0)))
+                .collect(),
+        }
+    }
+
+    /// The end of the queue for the worker with this thread ID (from 1).
+    fn worker(&self, thread_id: usize) -> PrefetchedPairs<'_> {
+        let unstarted = thread_id
+            .checked_sub(1)
+            .and_then(|slot| self.unstarted.get(slot))
+            .expect("every streaming worker has an unstarted-pair count");
+        PrefetchedPairs {
+            queue: self,
+            unstarted: &unstarted.0,
             batch: Vec::new().into_iter(),
         }
     }
 
+    /// Waits until every pair taken from the queue has been started or given up.
+    ///
+    /// The caller must have taken the error from the queue, so that no more
+    /// pairs are taken, and must hold no read progress slot, so that no worker
+    /// waits for it.
+    fn wait_until_taken_pairs_started(&self) {
+        while self
+            .unstarted
+            .iter()
+            .any(|count| count.0.load(Ordering::Acquire) != 0)
+        {
+            thread::yield_now();
+        }
+    }
+}
+
+/// One worker's end of the prefetch queue: the batch it holds and the queue
+/// the next batch comes from.
+struct PrefetchedPairs<'a> {
+    queue: &'a InputPrefetchQueue,
+    unstarted: &'a AtomicUsize,
+    batch: std::vec::IntoIter<NormalizedPair>,
+}
+
+impl PrefetchedPairs<'_> {
     fn next_pair(&mut self) -> Result<Option<NormalizedPair>, InputError> {
         loop {
             if let Some(pair) = self.batch.next() {
+                self.unstarted.store(self.batch.len(), Ordering::Release);
                 return Ok(Some(pair));
             }
-            match lock_unpoisoned(self.receiver).recv() {
+            let message = {
+                let receiver = lock_unpoisoned(&self.queue.receiver);
+                let message = receiver.recv();
+                // Counted before the lock is released: a worker that takes the
+                // error after this batch sees the batch's pairs as unstarted.
+                if let Ok(Ok(batch)) = &message {
+                    self.unstarted.store(batch.len(), Ordering::Release);
+                }
+                message
+            };
+            match message {
                 Ok(Ok(batch)) => self.batch = batch.into_iter(),
                 Ok(Err(error)) => return Err(error),
                 Err(_) => return Ok(None),
             }
         }
+    }
+}
+
+impl Drop for PrefetchedPairs<'_> {
+    /// A worker that stops early never starts the pairs it still holds.
+    fn drop(&mut self) {
+        self.unstarted.store(0, Ordering::Release);
     }
 }
 
@@ -1038,13 +1106,16 @@ where
     let metrics = Mutex::new(reporting_metrics(pairing, options));
     let perf_metrics = Mutex::new(PerfMetricsAuthority::default());
     let periodic_metrics_renderer = Mutex::new(PerfMetricsRenderer::default());
-    let (mut input_prefetch_sender, input_prefetch_receiver) = if use_input_prefetch {
+    let (mut input_prefetch_sender, input_prefetch_queue) = if use_input_prefetch {
         let capacity = worker_count
             .checked_mul(INPUT_PREFETCH_PAIRS_PER_WORKER / INPUT_PREFETCH_BATCH_PAIRS)
             .expect("streaming input prefetch capacity overflow")
             .max(1);
         let (sender, receiver) = mpsc::sync_channel(capacity);
-        (Some(sender), Some(Mutex::new(receiver)))
+        (
+            Some(sender),
+            Some(InputPrefetchQueue::new(receiver, worker_count)),
+        )
     } else {
         (None, None)
     };
@@ -1090,14 +1161,19 @@ where
             let thread_read_progress = thread_read_progress.as_ref();
             let sam_output_config = sam_output_config.clone();
             let trace = worker_trace.as_ref();
-            let input_prefetch_receiver = input_prefetch_receiver.as_ref();
+            let input_prefetch_queue = input_prefetch_queue.as_ref();
             let input_prefetch_cancelled = &input_prefetch_cancelled;
             handles.push((
                 thread_id,
                 scope.spawn(move || {
                     let cancel_prefetch_on_exit =
                         CancelInputPrefetchOnDrop(input_prefetch_cancelled);
-                    let mut prefetched = input_prefetch_receiver.map(PrefetchedPairs::new);
+                    let mut prefetched = input_prefetch_queue.map(|queue| queue.worker(thread_id));
+                    let before_input_error = || {
+                        if let Some(queue) = input_prefetch_queue {
+                            queue.wait_until_taken_pairs_started();
+                        }
+                    };
                     let result = match thread_read_progress {
                         Some(thread_read_progress) => {
                             let mut progress_slot = thread_read_progress.worker_slot(thread_id);
@@ -1124,6 +1200,7 @@ where
                                     None => next_streaming_physical_pair(source, trace),
                                 },
                                 move |occurrence_key| progress_slot.update_and_wait(occurrence_key),
+                                before_input_error,
                             )
                         }
                         None => run_phase_a_streaming_worker_thread(
@@ -1149,6 +1226,7 @@ where
                                 None => next_streaming_physical_pair(source, trace),
                             },
                             |_| {},
+                            before_input_error,
                         ),
                     };
                     drop(cancel_prefetch_on_exit);
@@ -1619,7 +1697,7 @@ fn merge_and_render_per_read_metrics(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_phase_a_streaming_worker_thread<'a, I, N, P>(
+fn run_phase_a_streaming_worker_thread<'a, I, N, P, E>(
     options: &ParsedAlignOptions,
     runtime: &AlignmentRuntime<'a, I>,
     index: &'a IndexInfo<I>,
@@ -1639,11 +1717,13 @@ fn run_phase_a_streaming_worker_thread<'a, I, N, P>(
     event_tx: &mpsc::Sender<PhaseAStreamingMultiWorkerEventEnvelope>,
     mut next_read: N,
     mut update_progress: P,
+    before_input_error: E,
 ) -> Result<(), PhaseASingleWorkerError>
 where
     I: GlobalGfmIndexWord + Send + Sync,
     N: FnMut() -> Result<Option<NormalizedPair>, InputError>,
     P: FnMut(OccurrenceKey),
+    E: FnOnce(),
 {
     let aligner_profile = std::env::var_os("HISAT2_RS_ALIGNER_PROFILE").is_some();
     let reorder = output_reordering_enabled(options);
@@ -1678,7 +1758,10 @@ where
                 Ok(Some(pair)) => pair,
                 Ok(None) => break,
                 Err(error) => {
+                    // Retire this worker's read progress first: a worker still
+                    // starting the pairs it holds may be waiting for it.
                     drop(update_progress);
+                    before_input_error();
                     send_streaming_worker_event(
                         event_tx,
                         PhaseAStreamingMultiWorkerEvent::InputError(error),
@@ -2672,8 +2755,8 @@ mod tests {
         let observed = thread::scope(|scope| {
             let producer =
                 scope.spawn(|| run_streaming_input_prefetch(&source, sender, &cancelled));
-            let receiver = Mutex::new(receiver);
-            let mut prefetched = PrefetchedPairs::new(&receiver);
+            let queue = InputPrefetchQueue::new(receiver, 1);
+            let mut prefetched = queue.worker(1);
             let mut observed = Vec::new();
             while let Some(pair) = prefetched.next_pair().unwrap() {
                 observed.push(pair.rdid);
@@ -2684,6 +2767,84 @@ mod tests {
 
         assert_eq!(observed, (0..read_count).collect::<Vec<_>>());
         fs::remove_file(path).unwrap();
+    }
+
+    /// A queue holding three pairs and then an input error, as the producer
+    /// leaves it for a malformed fourth record.
+    fn prefetch_queue_ending_in_an_error(worker_count: usize) -> InputPrefetchQueue {
+        let path = write_temp_fastq(&numbered_fastq(3));
+        let options = crate::cli::parse_align_args(vec![
+            "hisat2-rs".to_string(),
+            "-p".to_string(),
+            worker_count.to_string(),
+            "-x".to_string(),
+            "idx".to_string(),
+            "-U".to_string(),
+            path.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        let prepared_input = PreparedInput::open(&options).unwrap();
+        let mut source = StreamingReadSource::new(&options.align, prepared_input, false);
+        let pairs = (0..3)
+            .map(|_| source.next_physical_pair().unwrap().unwrap())
+            .collect();
+        fs::remove_file(path).unwrap();
+        let (sender, receiver) = mpsc::sync_channel(2);
+        sender.send(Ok(pairs)).unwrap();
+        sender.send(Err(InputError::NoValidReadFiles)).unwrap();
+        InputPrefetchQueue::new(receiver, worker_count)
+    }
+
+    #[test]
+    fn an_input_error_waits_until_pairs_taken_before_it_are_started() {
+        let queue = prefetch_queue_ending_in_an_error(3);
+        let mut holder = queue.worker(1);
+        let mut reporter = queue.worker(2);
+        // A worker that never took a batch holds nothing back.
+        let _idle = queue.worker(3);
+        assert_eq!(holder.next_pair().unwrap().unwrap().rdid, 0);
+        assert!(matches!(
+            reporter.next_pair(),
+            Err(InputError::NoValidReadFiles)
+        ));
+
+        thread::scope(|scope| {
+            // Moved in, so a failed assertion drops it and frees the waiter.
+            let mut holder = holder;
+            let (done_tx, done_rx) = mpsc::channel();
+            let queue = &queue;
+            scope.spawn(move || {
+                queue.wait_until_taken_pairs_started();
+                done_tx.send(()).unwrap();
+            });
+            let still_waiting = || done_rx.recv_timeout(Duration::from_millis(50)).is_err();
+            assert!(
+                still_waiting(),
+                "two pairs taken before the error are unstarted"
+            );
+            assert_eq!(holder.next_pair().unwrap().unwrap().rdid, 1);
+            assert!(
+                still_waiting(),
+                "one pair taken before the error is unstarted"
+            );
+            assert_eq!(holder.next_pair().unwrap().unwrap().rdid, 2);
+            done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("the error waits no longer once every taken pair is started");
+            assert!(holder.next_pair().unwrap().is_none());
+        });
+    }
+
+    #[test]
+    fn a_worker_that_stops_early_does_not_hold_back_an_input_error() {
+        let queue = prefetch_queue_ending_in_an_error(2);
+        let mut holder = queue.worker(1);
+        let mut reporter = queue.worker(2);
+        assert_eq!(holder.next_pair().unwrap().unwrap().rdid, 0);
+        assert!(reporter.next_pair().is_err());
+        // The worker stops (a read limit, a failure) with two pairs unstarted.
+        drop(holder);
+        queue.wait_until_taken_pairs_started();
     }
 
     #[test]
